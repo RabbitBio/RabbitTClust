@@ -12,6 +12,7 @@ option(USE_GREEDY "use greedy incremental cluster" ON)
 # option(USE_LEIDEN "use Leiden community detection cluster" OFF)  # DISABLED
 option(USE_DBSCAN "use DBSCAN density-based clustering" OFF)
 option(BUILD_CONTAINMENT_SCC "build directed FracMinHash containment-SCC module" ON)
+option(BUILD_INDEXED_MODES "build indexed budget selection and strict refinement" ON)
 
 
 
@@ -123,6 +124,10 @@ list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/containment_scc.cpp")
 list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/containment_scc_main.cpp")
 list(REMOVE_ITEM DIR_SRCS "src/containment_scc.cpp")
 list(REMOVE_ITEM DIR_SRCS "src/containment_scc_main.cpp")
+list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/indexed_clustering.cpp")
+list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/indexed_clustering_main.cpp")
+list(REMOVE_ITEM DIR_SRCS "src/indexed_clustering.cpp")
+list(REMOVE_ITEM DIR_SRCS "src/indexed_clustering_main.cpp")
 
 # Exclude leiden.cpp from compilation (always exclude since Leiden is disabled)
 list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/leiden.cpp")
@@ -162,21 +167,43 @@ else()
 endif()
 endif()
 
+if(BUILD_CONTAINMENT_SCC OR BUILD_INDEXED_MODES)
+	add_library(rabbittclust_fmh STATIC src/containment_scc.cpp)
+	target_link_libraries(rabbittclust_fmh PUBLIC rabbitsketch_embedded z)
+endif()
+
 if(BUILD_CONTAINMENT_SCC)
 	add_executable(clust-containment
-		src/containment_scc_main.cpp
-		src/containment_scc.cpp)
-	target_link_libraries(clust-containment rabbitsketch_embedded z)
+		src/containment_scc_main.cpp)
+	target_link_libraries(clust-containment rabbittclust_fmh)
 	install(TARGETS clust-containment DESTINATION ./)
 
 	if(BUILD_TESTING)
 		add_executable(containment-scc-test
-			tests/containment_scc_test.cpp
-			src/containment_scc.cpp)
-		target_link_libraries(containment-scc-test rabbitsketch_embedded z)
+			tests/containment_scc_test.cpp)
+		target_link_libraries(containment-scc-test rabbittclust_fmh)
 		target_compile_definitions(containment-scc-test PRIVATE
 			RABBITTCLUST_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/containment_scc")
 		add_test(NAME containment-scc-test COMMAND containment-scc-test)
+	endif()
+endif()
+
+if(BUILD_INDEXED_MODES)
+	add_library(rabbittclust_indexed STATIC src/indexed_clustering.cpp)
+	target_link_libraries(rabbittclust_indexed PUBLIC rabbittclust_fmh)
+	if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+		target_link_libraries(rabbittclust_indexed PUBLIC stdc++fs)
+	endif()
+	add_executable(clust-budget src/indexed_clustering_main.cpp)
+	target_link_libraries(clust-budget rabbittclust_indexed)
+	add_executable(clust-strict src/indexed_clustering_main.cpp)
+	target_compile_definitions(clust-strict PRIVATE RABBIT_STRICT_CLI)
+	target_link_libraries(clust-strict rabbittclust_indexed)
+	install(TARGETS clust-budget clust-strict DESTINATION ./)
+	if(BUILD_TESTING)
+		add_executable(indexed-clustering-test tests/indexed_clustering_test.cpp)
+		target_link_libraries(indexed-clustering-test rabbittclust_indexed)
+		add_test(NAME indexed-clustering-test COMMAND indexed-clustering-test)
 	endif()
 endif()
 

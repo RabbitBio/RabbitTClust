@@ -1,0 +1,25 @@
+# Indexed representative selection and strict refinement — 2026-11-03
+
+User request: develop both modes, keep performance reasonably close to MST, seek supported findings on release 233. Explicit constraint: use inverted indexes and existing MST/Greedy computation-reduction techniques; do not build distance matrices.
+
+Inputs/truth and genus calibration split are unchanged from ../233_evaluation. Preserve the completed baseline experiment. New artifacts: /home/user_home/tongz/Finish/experiments/RabbitTClust_233_indexed_20261103. Use the existing FracMinHash cache for cached runs; separately measure complete workflows from the original genome list. No taxonomy labels participate in the algorithms.
+
+Implementation targets:
+- Native clust-budget and clust-strict CLIs sharing RabbitSketch FracMinHash construction/cache support.
+- Exact positive-intersection retrieval from inverted postings; thread-local epoch/count/touched arrays; candidate-only iteration; sketch-size bounds and required-common-hash bounds; compare Jaccard directly, with logarithms only for output; batch work and preserve deterministic tie-breaking.
+- Budget mode: candidate-restricted, full-population weighted facility-location greedy selection with lazy marginal-gain upper bounds. No candidate/reference distance matrix. Farthest-first and random are controls. Optional population/coarse-group balance uses unlabeled Greedy parents, never truth taxonomy. Exact full-genome nearest-representative distances are maintained from complete postings.
+- Strict mode: inverted-index Greedy parents, then local refinement. Triangle-inequality certificates in retained-set Jaccard space may accept safe additions; uncertified cases use exact inverted intersection counts and safe size/common bounds. Missing index candidates are never evidence for accepting an unsafe pair. No global complete-linkage equivalence is claimed.
+
+Initial fixed settings: k=20, scaled=10000, sketch seed=42, 64 threads, minimum sequence length=10000. Budget K=50/200/1000, candidate pool=4000, selection seeds=42/123/2026; balance alpha=0 or 0.5 (plus alpha=1 as descriptive sensitivity if feasible). Greedy parent distance and strict diameter initially 0.05; sensitivity 0.03 and 0.08 selected only using calibration taxonomy. Preserve all attempts and document implementation changes before rerunning.
+
+Performance: primary reference is a freshly measured native KSSD MST whole workflow, not its subsecond cached tree cut. Initial engineering target is <=1.5x observed MST whole-workflow median and <=MST peak RSS for the tested default K=200 modes; this is a target, not an assumed outcome. Record cache-only latency separately. Measured heavy jobs are serial. No page-cache clearing. Use repeated full-workflow timings and paired cached ablations when useful. Do not omit index construction, parent clustering, assignment or I/O from the whole workflow.
+
+Correctness: compare inverted counts with direct set intersections, lazy facility choices with brute-force gains on small inputs, batched Greedy with serial Greedy, and strict certificates with exhaustive pair checks. Verify thread determinism, threshold boundaries, malformed inputs and cache roundtrip. Full-data strict output gets an independent exhaustive within-cluster audit; audits may enumerate pairs but must not allocate a distance matrix.
+
+Findings: annotate results using the provided assembly summary, quantify representation of rare taxa and assembly categories, and examine strict split/merge cases. Run directional FastANI 1.34 comparisons on prespecified candidate/control panels, retaining missing outputs and query alignment fractions. Selected panels are explanatory case studies, not prevalence estimates. Distinguish new observations in this dataset from already-known biological relationships; do not claim new species, contamination or ANI guarantees from Sketch alone.
+
+Relevant implementation sources: existing src/MST.cpp and src/greedy.cpp; facility-location lazy greedy is a standard submodular selection strategy, not claimed as a novel algorithm. FastANI output semantics: https://github.com/ParBLiSS/FastANI .
+
+Execution clarification, before the sensitivity runs: hold the default 0.05 Greedy parents fixed when changing strict diameter to 0.03/0.08. This isolates refinement-threshold effects from changes in the parent partition. These cache-only sensitivity runs explicitly reuse `.parents`; their latency excludes new parent construction and is not a raw-workflow timing. Also test the old KSSD Greedy parents to compare refinement on the same partition as the earlier complete-linkage experiment. Full-data gain-batch ablation uses 8 versus 32; the unit oracle additionally covers batch size 1.
+
+Add an 8-thread cached run of each default mode after observing a large-parent bottleneck in strict refinement. Compare it with the 64-thread output and resource counters; this is a diagnostic two-point comparison, not a complete scaling study. Keep first-budget-raw timing with its documented CLI-rebuild overlap out of the primary timing median and use repetitions 2/3/4 instead.

@@ -1,4 +1,5 @@
 #include "containment_scc.h"
+#include "sketch_dataset.h"
 
 #include "fracminhash.h"
 #include "kseq.h"
@@ -31,15 +32,6 @@ namespace rabbittclust {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-struct FracNode {
-    uint32_t id = 0;
-    std::string file_name;
-    std::string sequence_name;
-    std::string comment;
-    uint64_t length = 0;
-    std::vector<uint64_t> hashes;
-};
 
 struct PostingIndex {
     phmap::flat_hash_map<uint64_t, uint32_t> hash_to_slot;
@@ -1319,6 +1311,35 @@ bool writeAuxiliaryOutputs(
 }
 
 } // namespace
+
+bool prepareSketchDataset(const ContainmentSccOptions& options,
+                          SketchDataset& data, std::string& error) {
+    data.kmer_size = options.kmer_size;
+    data.scaled = options.scaled;
+    data.seed = options.seed;
+    data.by_file = options.sketch_by_file;
+    bool ok;
+    if (!options.load_sketch_file.empty()) {
+        ok = loadSketchCache(options.load_sketch_file, data.nodes,
+            data.kmer_size, data.scaled, data.seed, data.by_file, error);
+    } else {
+        ok = data.by_file ? sketchFileList(options, data.nodes, error)
+                          : sketchSequences(options, data.nodes, error);
+        if (ok && !options.save_sketch_file.empty())
+            ok = saveSketchCache(options.save_sketch_file, data.nodes,
+                data.kmer_size, data.scaled, data.seed, data.by_file, error);
+    }
+    if (!ok) return false;
+    if (data.nodes.empty()) { error = "no input passed --min-length"; return false; }
+    for (const auto& node : data.nodes) {
+        if (node.hashes.empty()) {
+            error = "empty retained sketch for " + node.file_name +
+                    "; use a smaller --scaled or inspect the input sequence";
+            return false;
+        }
+    }
+    return true;
+}
 
 SccPartition computeStronglyConnectedComponents(
     size_t node_count,

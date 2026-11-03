@@ -70,6 +70,14 @@ make -j8 && make install
 After installing igraph, return to the RabbitTClust directory and run `./install.sh` again to compile `clust-leiden`.
 ## Usage
 
+### Indexed budget selection and strict refinement
+
+Source builds also provide `clust-budget` for selecting a fixed number of real representatives and `clust-strict` for locally refining clusters under a retained-Sketch diameter bound. Both share RabbitSketch FracMinHash construction/cache support, use complete inverted indexes, and avoid distance matrices. See the [algorithm definitions, commands, outputs, and 233 validation protocol](benchmark/233_indexed/README.md). These targets can be disabled with `-DBUILD_INDEXED_MODES=OFF`.
+
+Facility Location uses **all input genomes as candidates by default** (`--candidates 0`). Use `--candidates 4000` to explicitly limit the pool, or `--candidate-list` to supply a fixed pool. With the default full pool, candidate sampling is skipped and `--selection-seed` does not change the selection for a fixed Sketch dataset.
+
+For controlled method studies, `clust-budget --candidate-policy` separates candidate sampling from `--balance`; `--candidate-list` freezes candidates, and `--pool-coverage` measures their coverage ceiling by reusing initial queries. `clust-strict --order` varies members after the same anchor. See the [proofs, complexity, research boundaries, and examples](benchmark/233_methods/METHODS_zh.md) and [controlled 233 protocol](benchmark/233_methods/PROTOCOL.md).
+
 ### Sketch selection
 
 Use `--sketch` to select the sketch implementation. The default remains RabbitTClust's original `minhash` mode.

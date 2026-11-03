@@ -43,6 +43,20 @@
 !benchmark/analysis/
 !benchmark/analysis/*
 
+# Reproducible 233 evaluation source; generated artifacts stay outside the repo.
+!benchmark/233_evaluation/
+!benchmark/233_evaluation/*.py
+!benchmark/233_evaluation/*.cpp
+!benchmark/233_evaluation/*.md
+!benchmark/233_indexed/
+!benchmark/233_indexed/*.py
+!benchmark/233_indexed/*.cpp
+!benchmark/233_indexed/*.md
+!benchmark/233_methods/
+!benchmark/233_methods/*.py
+!benchmark/233_methods/*.cpp
+!benchmark/233_methods/*.md
+
 # Keep the reproducible Release 233 containment report, but not its large
 # generated cluster, label, cache, and timing artifacts.
 !benchmark/results/
