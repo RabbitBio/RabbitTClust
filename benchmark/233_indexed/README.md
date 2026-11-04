@@ -46,6 +46,8 @@ build-indexed/clust-strict --load-sketch 233.fmh \
 
 `--method farthest` 实现保留集合 Jaccard 距离上的最远点选择；`--method random` 是相同预算的随机对照。两者也通过完整倒排表维护全量最近代表距离。预算模式始终给每个对象一个归属，但不承诺所有对象距代表小于某个阈值；零重叠对象也会有一个任意的等距归属。选出的 K 个对象各自保留自己的组，保证输出 K 个非空代表组。
 
+Facility Location 默认使用哈希聚合上界延迟首次精确评分，以1、4、16、64、128的自适应批量刷新候选，并复用同轮已计算的代表查询。完全相同的候选 Sketch 共享评分；支持 AVX-512 的构建使用向量化完整倒排计数。`--lazy-batch` 控制最大批量，`--progress` 显示进度；`--eager-init`、`--fixed-lazy-batch`、`--no-query-reuse`、`--scalar-counting`、`--no-sketch-dedup` 用于配对核查。详见 [优化说明](../233_methods/FACILITY_OPTIMIZATION_zh.md)。
+
 ## 局部严格一致性的含义
 
 `clust-strict` 是固定父簇内、确定性顺序的 first-fit 直径约束细分，**不是全局 complete linkage**。不跨父簇合并，也不承诺最少簇数或最优层次树。
@@ -70,7 +72,7 @@ Mash 阈值 τ 换算为 `Jmin=exp(-kτ)/(2-exp(-kτ))`。最终每个输出簇�
 
 本目录保存的是此前候选池为 4000 的实验协议和结果；`run.py` 显式固定该数量。当前程序默认已改为全候选，复现历史实验时须保留其候选数量参数，不能把旧计时当作全候选性能。
 
-`-o prefix` 生成 RabbitTClust 标准分组文件；并生成 `.members.tsv`、`.representatives.list`、`.representatives.tsv`、`.summary.tsv`。预算模式另有 `.candidates.tsv` 和逐轮 `.gains.tsv`；严格模式另有 `.parents` 和 `.witnesses.tsv`。witness 是不满足阈值的具体成员对，每个父簇最多保存 16 个，仅用于案例定位，不能从其条数估计总违规数。
+`-o prefix` 生成 RabbitTClust 标准分组文件；并生成 `.members.tsv`、`.representatives.list`、`.representatives.tsv`、`.summary.tsv`。预算模式另有 `.candidates.tsv` 和逐轮 `.gains.tsv`，Facility Location 还输出 `.progress.tsv` 阶段计数；严格模式另有 `.parents` 和 `.witnesses.tsv`。witness 是不满足阈值的具体成员对，每个父簇最多保存 16 个，仅用于案例定位，不能从其条数估计总违规数。
 
 `summary.tsv` 记录倒排访问量、精确检查量、剪枝计数和各阶段耗时。峰值 RSS 和命令墙钟时间由实验 runner 的 GNU time 独立记录。代表输出第一行就是该组实际选中的代表。
 

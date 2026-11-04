@@ -95,6 +95,14 @@ void verifyBudget(const SketchDataset& data,BudgetOptions options) {
     const auto s=indexedBudget(data,alternate);
     require(r.representatives==s.representatives,"thread/batch/pruning deterministic budget");
     require(r.assignment==s.assignment,"thread/batch/pruning deterministic assignments");
+    auto eager=options;eager.lazy_initialization=false;eager.adaptive_lazy_batch=false;
+    eager.reuse_queries=false;eager.threads=2;eager.lazy_batch=7;
+    eager.vectorized_counting=false;eager.deduplicate_candidates=false;
+    const auto reference=indexedBudget(data,eager);
+    require(r.representatives==reference.representatives,"gain bounds/adaptive batching changed greedy selections");
+    require(r.assignment==reference.assignment,"query reuse changed assignments");
+    for(size_t i=0;i<r.gains.size();++i)close(r.gains[i],reference.gains[i],"query reuse changed accepted gains");
+    require(r.pool_similarity==reference.pool_similarity,"analytic full-pool ceiling changed diagnostic output");
 }
 void verifyStrict(const SketchDataset& data,StrictOptions options,const IndexedPartition* parents=nullptr) {
     const auto r=indexedStrict(data,options,parents);
@@ -124,6 +132,8 @@ void verifyDefaultCandidates() {
     std::vector<uint32_t> expected(data.nodes.size());std::iota(expected.begin(),expected.end(),0);
     require(full.candidates==expected,"default must include every input, even above 4000");
     require(full.representatives==std::vector<uint32_t>({0,1}),"full-pool tie breaking");
+    require(full.metrics.at("constant_candidates")==data.nodes.size() &&
+            full.metrics.at("actual_gain_evaluations")==0,"isolated candidates must use exact constant gains");
     for(uint32_t count:{0u,4101u,5000u}) {
         options.candidates=count;options.selection_seed=123;options.candidate_policy="representatives";
         const auto alternate=indexedBudget(data,options);
@@ -139,6 +149,21 @@ void verifyDefaultCandidates() {
     options.candidate_ids={4099,4100};
     require(indexedBudget(data,options).candidates==options.candidate_ids,"fixed list overrides candidate limit");
 }
+void verifyUnequalSketchBounds() {
+    SketchDataset data;data.kmer_size=5;
+    for(uint32_t i=0;i<18;++i) {
+        FracNode node;node.id=i;
+        const uint32_t size=1u<<(i%8);
+        for(uint32_t h=0;h<size;++h)node.hashes.push_back(h+(i/8)*100);
+        data.nodes.push_back(std::move(node));
+    }
+    data.nodes[16].hashes=data.nodes[15].hashes;
+    data.nodes[17].hashes={9999};
+    for(double balance:{0.,.5,1.})for(uint32_t k:{1u,9u,18u}) {
+        BudgetOptions options;options.budget=k;options.balance=balance;
+        options.pool_coverage=true;verifyBudget(data,options);
+    }
+}
 }
 int main() {
     try {
@@ -151,6 +176,7 @@ int main() {
             StrictOptions strict;strict.distance=distance;strict.parent_distance=.3;verifyStrict(data,strict);
         }
         verifyDefaultCandidates();
+        verifyUnequalSketchBounds();
         BudgetOptions budget;budget.threads=1;
         for(uint32_t k:{1u,13u,71u})for(double balance:{0.,.5,1.}) {
             budget.budget=k;budget.balance=balance;verifyBudget(data,budget);

@@ -36,6 +36,8 @@ int main(int argc,char** argv) {
     BudgetOptions budget;StrictOptions strict;
     std::string prefix,parents,candidate_list;
     bool disable_size=false,disable_certificates=false;
+    bool eager_init=false,fixed_lazy_batch=false,disable_query_reuse=false;
+    bool scalar_counting=false,disable_sketch_dedup=false;
     app.add_option("-i,--input",input.input_file,"FASTA/FASTA.GZ, or a list of genome files with -l");
     app.add_flag("-l,--list",input.sketch_by_file,"one genome FASTA path per line");
     app.add_option("--load-sketch,--presketched",input.load_sketch_file,"reuse a native RTCFMH01 cache (header sets k/scaled/seed)");
@@ -68,7 +70,13 @@ int main(int argc,char** argv) {
     app.add_option("--balance",budget.balance,"mixture of population and unlabeled parent-group weights, 0..1 (default 0)");
     app.add_option("--parent-distance",budget.parent_distance,"coarse Greedy grouping for balanced weights or grouped candidates (default .05)");
     app.add_option("--greedy-batch",budget.greedy_batch,"exact coarse Greedy query batch size (default 512)");
-    app.add_option("--lazy-batch",budget.lazy_batch,"parallel lazy-gain refresh batch (default 32)");
+    app.add_option("--lazy-batch",budget.lazy_batch,"maximum lazy-gain refresh batch (default 128; adaptive 1,4,16,64,128)");
+    app.add_flag("--eager-init",eager_init,"score every candidate initially instead of using safe hash-wise gain bounds");
+    app.add_flag("--fixed-lazy-batch",fixed_lazy_batch,"disable adaptive lazy batches for paired verification");
+    app.add_flag("--no-query-reuse",disable_query_reuse,"repeat accepted-representative queries for paired verification");
+    app.add_flag("--scalar-counting",scalar_counting,"disable AVX-512 posting counts for paired verification");
+    app.add_flag("--no-sketch-dedup",disable_sketch_dedup,"score identical candidate Sketches separately for paired verification");
+    app.add_flag("--progress",budget.progress,"report representative-selection checkpoints to stderr");
 #endif
     CLI11_PARSE(app,argc,argv);
     try {
@@ -78,6 +86,11 @@ int main(int argc,char** argv) {
             throw std::invalid_argument("invalid thread count, k-mer length, or scale");
         budget.threads=strict.threads=input.threads;
         budget.size_pruning=strict.size_pruning=!disable_size;
+        budget.lazy_initialization=!eager_init;
+        budget.adaptive_lazy_batch=!fixed_lazy_batch;
+        budget.reuse_queries=!disable_query_reuse;
+        budget.vectorized_counting=!scalar_counting;
+        budget.deduplicate_candidates=!disable_sketch_dedup;
         strict.certificates=!disable_certificates;
         const double started=omp_get_wtime();
         SketchDataset data;std::string error;
@@ -134,6 +147,9 @@ int main(int argc,char** argv) {
         stats["balance"]=budget.balance;stats["selection_seed"]=budget.selection_seed;
         stats["lazy_batch"]=budget.lazy_batch;stats["parent_distance"]=budget.parent_distance;
         stats["candidate_mix"]=budget.candidate_mix;stats["pool_coverage"]=budget.pool_coverage;
+        stats["adaptive_lazy_batch"]=budget.adaptive_lazy_batch;stats["query_reuse"]=budget.reuse_queries;
+        stats["vectorized_counting_requested"]=budget.vectorized_counting;
+        stats["candidate_deduplication"]=budget.deduplicate_candidates;
         partition.labels=std::move(result.assignment);partition.groups.resize(result.representatives.size());
         for (uint32_t i=0;i<data.nodes.size();++i) partition.groups[partition.labels[i]].push_back(i);
         representatives=std::move(result.representatives);assigned_similarity=std::move(result.similarity);
@@ -147,6 +163,12 @@ int main(int argc,char** argv) {
         for (uint32_t id:result.candidates) candidates<<id<<'\t'<<clean(data.nodes[id].file_name)<<'\n';
         auto gains=outputFile(prefix+".gains.tsv");gains<<"selection\tnode_id\tmarginal_gain\n";
         for (uint32_t i=0;i<representatives.size();++i) gains<<i<<'\t'<<representatives[i]<<'\t'<<result.gains[i]<<'\n';
+        if(!result.checkpoints.empty()) {
+            auto progress=outputFile(prefix+".progress.tsv");
+            progress<<"representatives\tselection_seconds\texact_gain_evaluations\tquery_posting_visits\n";
+            for(const auto& point:result.checkpoints)
+                progress<<point.representatives<<'\t'<<point.seconds<<'\t'<<point.gain_evaluations<<'\t'<<point.posting_visits<<'\n';
+        }
         if(!result.pool_similarity.empty()) {
             auto pool=outputFile(prefix+".pool_coverage.tsv");pool<<"node_id\tpool_max_jaccard\tselected_max_jaccard\n";
             for(uint32_t i=0;i<data.nodes.size();++i)

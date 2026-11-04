@@ -20,7 +20,13 @@ struct BudgetOptions {
     uint32_t candidates = 0;
     uint64_t selection_seed = 42;
     int threads = 1;
-    uint32_t lazy_batch = 32;
+    uint32_t lazy_batch = 128;
+    bool lazy_initialization = true;
+    bool adaptive_lazy_batch = true;
+    bool reuse_queries = true;
+    bool vectorized_counting = true;
+    bool deduplicate_candidates = true;
+    bool progress = false;
     uint32_t greedy_batch = 512;
     double balance = 0.0;
     double parent_distance = 0.05;
@@ -34,6 +40,11 @@ struct BudgetOptions {
     std::vector<uint32_t> candidate_ids;
     bool pool_coverage = false;
 };
+struct BudgetCheckpoint {
+    uint32_t representatives;
+    double seconds;
+    uint64_t gain_evaluations, posting_visits;
+};
 struct BudgetResult {
     std::vector<uint32_t> representatives;
     std::vector<uint32_t> candidates;
@@ -41,6 +52,7 @@ struct BudgetResult {
     std::vector<double> similarity;
     std::vector<double> gains;
     std::vector<double> pool_similarity;
+    std::vector<BudgetCheckpoint> checkpoints;
     IndexedMetrics metrics;
 };
 struct StrictOptions {

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -13,6 +14,9 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <omp.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace rabbittclust {
 namespace {
@@ -21,7 +25,11 @@ constexpr double GUARD = 1e-13;
 struct Work {
     std::vector<uint32_t> count, mark, touched;
     uint32_t epoch = 0;
+    uint32_t last_candidate = NONE, last_round = NONE;
     uint64_t visits = 0, size_skips = 0, queries = 0, pairs = 0;
+    uint64_t size_checks = 0;
+    uint64_t size_filtered_targets = 0, vectorized_visits = 0;
+    bool counted_without_marks = false;
     explicit Work(size_t n) : count(n, 0), mark(n, 0) {}
     void begin() {
         touched.clear(); ++queries;
@@ -31,7 +39,7 @@ struct Work {
         if (mark[i] != epoch) { mark[i] = epoch; count[i] = 1; touched.push_back(i); }
         else ++count[i];
     }
-    uint32_t common(uint32_t i) const { return mark[i] == epoch ? count[i] : 0; }
+    uint32_t common(uint32_t i) const { return counted_without_marks ? count[i] : (mark[i] == epoch ? count[i] : 0); }
 };
 
 // CSR postings, like MST's shared memory index. IDs are local to `ids`.
@@ -68,27 +76,141 @@ public:
                 postings_[cursor[slots_.find(h)->second]++] = i;
     }
     void query(const FracNode& query, Work& work,
-               const std::vector<double>* current = nullptr, bool prune = true) const {
-        work.begin();
+               const std::vector<double>* current = nullptr, bool prune = true,
+               bool vectorized = false) const {
         const double nq = query.hashes.size();
+#if defined(__AVX512F__)
+        if(vectorized && ids.size()<=size_t(std::numeric_limits<int32_t>::max())) {
+            const __m512i zero=_mm512_setzero_si512();
+            const __m512i one=_mm512_set1_epi32(1);
+            // Clear only the previous query's nonzero counters. A zero counter
+            // now also identifies first touches, avoiding a second gather and
+            // timestamp scatter on every posting block.
+            if(work.counted_without_marks) {
+                size_t p=0;
+                for(;work.touched.size()-p>=16;p+=16) {
+                    const __m512i positions=_mm512_loadu_si512(work.touched.data()+p);
+                    _mm512_i32scatter_epi32(work.count.data(),positions,zero,4);
+                }
+                for(;p<work.touched.size();++p)work.count[work.touched[p]]=0;
+            } else std::fill(work.count.begin(),work.count.end(),0);
+            work.begin();work.counted_without_marks=true;
+            for(uint64_t h:query.hashes) {
+                const auto found=slots_.find(h);if(found==slots_.end())continue;
+                uint64_t p=offsets_[found->second];const uint64_t end=offsets_[found->second+1];
+                work.visits+=end-p;
+                for(;end-p>=16;p+=16) {
+                    // Every posting list has distinct IDs. Gather/scatter
+                    // therefore has no lane conflicts; compress preserves the
+                    // scalar first-touch order used for floating-point sums.
+                    const __m512i positions=_mm512_loadu_si512(postings_.data()+p);
+                    const __m512i counts=_mm512_i32gather_epi32(positions,work.count.data(),4);
+                    const __mmask16 fresh=_mm512_cmpeq_epi32_mask(counts,zero);
+                    const __m512i next=_mm512_add_epi32(counts,one);
+                    _mm512_i32scatter_epi32(work.count.data(),positions,next,4);
+                    if(fresh) {
+                        const size_t before=work.touched.size();
+                        work.touched.resize(before+__builtin_popcount(unsigned(fresh)));
+                        _mm512_mask_compressstoreu_epi32(work.touched.data()+before,fresh,positions);
+                    }
+                    work.vectorized_visits+=16;
+                }
+                for(;p<end;++p) {
+                    const uint32_t i=postings_[p];
+                    if(work.count[i]++==0)work.touched.push_back(i);
+                }
+            }
+            // Keep the vector counting loop branch-free with respect to sizes.
+            // These are post-count filters, not skipped posting updates.
+            if(prune && current) {
+                size_t keep=0;
+                for(uint32_t i:work.touched) {
+                    ++work.size_checks;
+                    if(std::min(nq,double(sizes[i]))<=((*current)[i]-GUARD)*std::max(nq,double(sizes[i]))) {
+                        ++work.size_filtered_targets;work.count[i]=0;
+                    } else work.touched[keep++]=i;
+                }
+                work.touched.resize(keep);
+            }
+            work.pairs+=work.touched.size();return;
+        }
+#endif
+        work.begin();work.counted_without_marks=false;
         for (uint64_t h : query.hashes) {
             const auto found = slots_.find(h);
             if (found == slots_.end()) continue;
             const uint32_t slot = found->second;
             for (uint64_t p = offsets_[slot]; p < offsets_[slot+1]; ++p) {
                 const uint32_t i = postings_[p]; ++work.visits;
-                // J <= min(size)/max(size). Only skip targets that cannot improve.
-                if (prune && current && std::min(nq, double(sizes[i])) <=
-                    ((*current)[i] - GUARD) * std::max(nq, double(sizes[i]))) {
-                    ++work.size_skips; continue;
+                if (!prune || !current) {
+                    work.touch(i);
+                } else if (work.mark[i] != work.epoch) {
+                    // Evaluate a target's size bound once per query, rather
+                    // than once for every shared hash. Zero records rejection.
+                    work.mark[i]=work.epoch; ++work.size_checks;
+                    if (std::min(nq, double(sizes[i])) <=
+                        ((*current)[i] - GUARD) * std::max(nq, double(sizes[i]))) {
+                        work.count[i]=0; ++work.size_skips;
+                    } else {
+                        work.count[i]=1; work.touched.push_back(i);
+                    }
+                } else if (work.count[i]) {
+                    ++work.count[i];
+                } else {
+                    ++work.size_skips;
                 }
-                work.touch(i);
             }
         }
         work.pairs += work.touched.size();
     }
     uint64_t postings() const { return postings_.size(); }
     size_t distinctHashes() const { return slots_.size(); }
+
+    // J(A,B) <= |A intersect B|/|A| and <= |A intersect B|/|B|.
+    // Hash-wise weight sums therefore bound initial facility gains in O(H),
+    // without expanding the sum of squared posting-list frequencies.
+    std::vector<double> initialGainBounds(const SketchDataset& data,
+            const std::vector<double>& weights, const std::vector<uint32_t>& candidates,
+            std::vector<uint8_t>& isolated, int threads) const {
+        std::vector<double> normalized(ids.size());
+        long double total_weight=0;
+        for(size_t i=0;i<ids.size();++i) {
+            normalized[i]=weights[ids[i]]/sizes[i];
+            total_weight+=weights[ids[i]];
+        }
+        std::vector<double> mass(slots_.size()), normalized_mass(slots_.size());
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 32)
+        for(size_t h=0;h<mass.size();++h) {
+            double a=0,b=0;
+            for(uint64_t p=offsets_[h];p<offsets_[h+1];++p) {
+                const uint32_t i=postings_[p];a+=weights[ids[i]];b+=normalized[i];
+            }
+            mass[h]=a;normalized_mass[h]=b;
+        }
+        std::vector<double> bounds(candidates.size());
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 32)
+        for(size_t c=0;c<candidates.size();++c) {
+            const uint32_t id=candidates[c];const auto& hashes=data.nodes[id].hashes;
+            long double a=0,b=0;bool alone=true;
+            for(uint64_t hash:hashes) {
+                const uint32_t h=slots_.at(hash);a+=mass[h];b+=normalized_mass[h];
+                if(offsets_[h+1]-offsets_[h]!=1 || ids[postings_[offsets_[h]]]!=id)alone=false;
+            }
+            isolated[id]=alone;
+            if(alone) {
+                bounds[c]=weights[id]; // No other selection can change this gain.
+            } else {
+                const long double bound=std::min(total_weight,std::min(a/hashes.size(),b));
+                // Conservative allowance for the nonnegative floating-point
+                // sums here and in the existing double-precision gain oracle.
+                const long double eps=std::numeric_limits<double>::epsilon();
+                const long double padding=8*eps*(data.nodes.size()+hashes.size()+4);
+                bounds[c]=std::nextafter(double(bound*(1+padding)+8*eps),
+                                         std::numeric_limits<double>::infinity());
+            }
+        }
+        return bounds;
+    }
 };
 
 // Dynamic representative-only index from Greedy; immutable during batch queries.
@@ -127,6 +249,9 @@ std::vector<uint32_t> allIds(size_t n) {
 void addWork(IndexedMetrics& metrics, const Work& work) {
     metrics["posting_visits"] += work.visits;
     metrics["size_pruned_postings"] += work.size_skips;
+    metrics["size_bound_checks"] += work.size_checks;
+    metrics["size_filtered_targets"] += work.size_filtered_targets;
+    metrics["vectorized_posting_visits"] += work.vectorized_visits;
     metrics["inverted_queries"] += work.queries;
     metrics["touched_pairs"] += work.pairs;
 }
@@ -277,8 +402,14 @@ BudgetResult indexedBudget(const SketchDataset& data, const BudgetOptions& optio
     for (int t = 0; t < options.threads; ++t) scratch.emplace_back(n);
     std::mt19937_64 rng(options.selection_seed);
     std::vector<uint8_t> selected(n, 0);
+    std::vector<uint8_t> isolated(n, 0);
+    auto candidate_alias=allIds(n);
+    uint64_t reused_queries=0, constant_accepts=0, duplicate_accepts=0;
     auto gain = [&](uint32_t candidate, Work& work, std::vector<double>* pool=nullptr) {
-        index.query(data.nodes[candidate], work, &result.similarity, options.size_pruning);
+        index.query(data.nodes[candidate], work,
+                    result.representatives.empty() ? nullptr : &result.similarity,
+                    options.size_pruning,options.vectorized_counting);
+        work.last_candidate=candidate;work.last_round=result.representatives.size();
         const uint32_t size = index.sizes[candidate];
         double value = 0;
         for (uint32_t i : work.touched) {
@@ -292,15 +423,31 @@ BudgetResult indexedBudget(const SketchDataset& data, const BudgetOptions& optio
         return value;
     };
     auto accept = [&](uint32_t candidate) {
-        auto& work = scratch[0];
-        index.query(data.nodes[candidate], work, &result.similarity, options.size_pruning);
         const uint32_t slot = result.representatives.size();
         double value = 0.;
-        for (uint32_t i : work.touched) {
-            const double j = similarity(work.count[i], index.sizes[candidate], index.sizes[i]);
-            if (j > result.similarity[i]) {
-                value += weights[i]*(j-result.similarity[i]);
-                result.similarity[i] = j; result.assignment[i] = slot;
+        if(candidate_alias[candidate]!=candidate && selected[candidate_alias[candidate]]) {
+            // An identical selected Sketch already supplies every similarity
+            // this duplicate could contribute. Preserve the requested real ID.
+            result.similarity[candidate]=1.;result.assignment[candidate]=slot;++duplicate_accepts;
+        } else if(isolated[candidate]) {
+            value=weights[candidate]*(1-result.similarity[candidate]);
+            result.similarity[candidate]=1.;result.assignment[candidate]=slot;++constant_accepts;
+        } else {
+            Work* cached=nullptr;
+            if(options.reuse_queries) for(auto& work:scratch)
+                if(work.last_candidate==candidate && work.last_round==slot) {cached=&work;break;}
+            if(cached) ++reused_queries;
+            else {
+                cached=&scratch[0];
+                index.query(data.nodes[candidate], *cached, &result.similarity,
+                            options.size_pruning,options.vectorized_counting);
+            }
+            for (uint32_t i : cached->touched) {
+                const double j = similarity(cached->count[i], index.sizes[candidate], index.sizes[i]);
+                if (j > result.similarity[i]) {
+                    value += weights[i]*(j-result.similarity[i]);
+                    result.similarity[i] = j; result.assignment[i] = slot;
+                }
             }
         }
         selected[candidate] = 1; result.representatives.push_back(candidate); result.gains.push_back(value);
@@ -336,53 +483,127 @@ BudgetResult indexedBudget(const SketchDataset& data, const BudgetOptions& optio
             }
         }
         std::sort(result.candidates.begin(), result.candidates.end());
+        std::vector<uint32_t> unique_candidates;
+        if(options.deduplicate_candidates) {
+            // Hashes only find possible duplicates; compare complete retained
+            // sets before sharing a candidate score. Input IDs remain eligible.
+            phmap::flat_hash_map<uint64_t,uint32_t> heads;heads.reserve(pool_size);
+            std::vector<uint32_t> next(n,NONE);
+            for(uint32_t id:result.candidates) {
+                uint64_t fingerprint=1469598103934665603ULL;
+                for(uint64_t h:data.nodes[id].hashes)fingerprint=(fingerprint^h)*1099511628211ULL;
+                auto entry=heads.find(fingerprint);uint32_t duplicate=NONE;
+                if(entry!=heads.end()) for(uint32_t other=entry->second;other!=NONE;other=next[other])
+                    if(data.nodes[other].hashes==data.nodes[id].hashes) {duplicate=other;break;}
+                if(duplicate!=NONE)candidate_alias[id]=duplicate;
+                else {
+                    if(entry==heads.end())heads.emplace(fingerprint,id);
+                    else {next[id]=entry->second;entry->second=id;}
+                    unique_candidates.push_back(id);
+                }
+            }
+        } else unique_candidates=result.candidates;
         result.metrics["candidate_seconds"]=omp_get_wtime()-candidate_begin;
         result.metrics["fixed_candidates"]=!options.candidate_ids.empty();
+        result.metrics["unique_candidate_sketches"]=unique_candidates.size();
+        result.metrics["duplicate_candidate_sketches"]=pool_size-unique_candidates.size();
         struct Entry { double value; uint32_t id, stamp; };
         struct LowerPriority {
             bool operator()(const Entry& a, const Entry& b) const {
                 return a.value != b.value ? a.value < b.value : a.id > b.id;
             }
         };
-        std::vector<Entry> initial(pool_size);
-        // Reuse the initial complete candidate queries. Only per-thread maxima
-        // are retained: O(T*N) scratch, no candidate-by-population matrix.
-        std::vector<std::vector<double>> pool_max;
-        if(options.pool_coverage) pool_max.assign(options.threads,std::vector<double>(n,0.));
-        #pragma omp parallel for num_threads(options.threads) schedule(dynamic, 4)
-        for (size_t c = 0; c < pool_size; ++c) {
-            const uint32_t id = result.candidates[c];
-            const int tid=omp_get_thread_num();
-            initial[c] = {gain(id, scratch[tid], options.pool_coverage ? &pool_max[tid] : nullptr), id, 0};
+        std::vector<Entry> initial(unique_candidates.size());
+        const double initialization_begin=omp_get_wtime();
+        // With every input eligible, the pool ceiling is exactly one via self
+        // matches. Restricted-pool diagnostics still require all exact queries.
+        const bool full_pool=pool_size==n;
+        const bool bounded=options.lazy_initialization && (!options.pool_coverage || full_pool);
+        uint64_t initial_evaluations=0;
+        if(bounded) {
+            const auto bounds=index.initialGainBounds(data,weights,unique_candidates,isolated,options.threads);
+            for(size_t c=0;c<unique_candidates.size();++c) initial[c]={bounds[c],unique_candidates[c],NONE};
+            result.metrics["bound_posting_visits"]=index.postings();
+            result.metrics["constant_candidates"]=std::count(isolated.begin(),isolated.end(),1);
+            if(options.pool_coverage) result.pool_similarity.assign(n,1.);
+        } else {
+            // Exact initialization remains available for paired verification.
+            std::vector<std::vector<double>> pool_max;
+            if(options.pool_coverage && !full_pool)pool_max.assign(options.threads,std::vector<double>(n,0.));
+            #pragma omp parallel for num_threads(options.threads) schedule(dynamic, 4)
+            for (size_t c = 0; c < unique_candidates.size(); ++c) {
+                const uint32_t id = unique_candidates[c];
+                const int tid=omp_get_thread_num();
+                initial[c] = {gain(id, scratch[tid], pool_max.empty() ? nullptr : &pool_max[tid]), id, 0};
+            }
+            initial_evaluations=unique_candidates.size();
+            if(options.pool_coverage && full_pool)result.pool_similarity.assign(n,1.);
+            else if(options.pool_coverage) {
+                result.pool_similarity.assign(n,0.);
+                #pragma omp parallel for num_threads(options.threads) schedule(static)
+                for(size_t i=0;i<n;++i) for(const auto& values:pool_max)
+                    result.pool_similarity[i]=std::max(result.pool_similarity[i],values[i]);
+            }
         }
-        if(options.pool_coverage) {
-            result.pool_similarity.assign(n,0.);
-            #pragma omp parallel for num_threads(options.threads) schedule(static)
-            for(size_t i=0;i<n;++i) for(const auto& values:pool_max)
-                result.pool_similarity[i]=std::max(result.pool_similarity[i],values[i]);
-            pool_max.clear();pool_max.shrink_to_fit();
-        }
+        result.metrics["gain_initialization_seconds"]=omp_get_wtime()-initialization_begin;
+        result.metrics["bounded_initialization"]=bounded;
+        result.metrics["initial_exact_gain_evaluations"]=initial_evaluations;
         std::priority_queue<Entry, std::vector<Entry>, LowerPriority> heap(LowerPriority{}, std::move(initial));
-        uint64_t refreshes = 0;
-        for (uint32_t round = 0; round < options.budget; ++round) {
-            while (heap.top().stamp != round) {
+        uint64_t refreshes = 0, batches=0, single_batches=0;
+        auto fresh=[&](const Entry& entry,uint32_t round) {return isolated[entry.id] || entry.stamp==round;};
+        auto checkpoint=[&](uint32_t count) {
+            if(count==1)result.metrics["first_choice_seconds"]=omp_get_wtime()-selection_begin;
+            if(count==1 || count==10 || count==50 || count==100 || count==200 || count==500 ||
+               count==1000 || count==2000 || count==5000 || count==10000 || count%20000==0 || count==options.budget) {
+                uint64_t visits=0;for(const auto& work:scratch)visits+=work.visits;
+                const double elapsed=omp_get_wtime()-selection_begin;
+                result.checkpoints.push_back({count,elapsed,initial_evaluations+refreshes,visits});
+                if(options.progress)std::cerr<<"facility: "<<count<<'/'<<options.budget<<" representatives, "
+                    <<elapsed<<" seconds, "<<initial_evaluations+refreshes<<" exact gain evaluations\n";
+            }
+        };
+        for (uint32_t round = 0; round < options.budget && !heap.empty(); ++round) {
+            size_t batch_limit=options.adaptive_lazy_batch ? 1 : options.lazy_batch;
+            while (!fresh(heap.top(),round)) {
                 std::vector<Entry> batch;
-                const size_t amount = std::min<size_t>(options.lazy_batch, heap.size());
+                const size_t amount = std::min(batch_limit, heap.size());
+                batch.reserve(amount);
                 for (size_t i = 0; i < amount; ++i) { batch.push_back(heap.top()); heap.pop(); }
-                #pragma omp parallel for num_threads(options.threads) schedule(dynamic, 1) reduction(+:refreshes)
-                for (size_t i = 0; i < batch.size(); ++i) {
-                    if (batch[i].stamp != round) {
-                        batch[i].value = gain(batch[i].id, scratch[omp_get_thread_num()]);
-                        batch[i].stamp = round; ++refreshes;
+                // Keep the OpenMP team size stable across small/large batches;
+                // changing it repeatedly can dominate short refinement rounds.
+                const int workers=amount==1 ? 1 : options.threads;
+                auto evaluate=[&](size_t i,int tid) {
+                    if(!fresh(batch[i],round)) {
+                        batch[i].value=gain(batch[i].id,scratch[tid]);batch[i].stamp=round;return 1u;
+                    }
+                    return 0u;
+                };
+                if(workers==1) {
+                    for(size_t i=0;i<batch.size();++i)refreshes+=evaluate(i,0);
+                } else {
+                    #pragma omp parallel for num_threads(workers) schedule(dynamic, 1) reduction(+:refreshes)
+                    for (size_t i = 0; i < batch.size(); ++i) {
+                        refreshes+=evaluate(i,omp_get_thread_num());
                     }
                 }
+                ++batches;if(amount==1)++single_batches;
                 for (const auto& entry : batch) heap.push(entry);
+                if(options.adaptive_lazy_batch)batch_limit=std::min<size_t>(options.lazy_batch,batch_limit*4);
             }
             const auto choice = heap.top(); heap.pop(); accept(choice.id);
+            checkpoint(round+1);
+        }
+        // Once all distinct candidate Sketches are selected, every remaining
+        // candidate has exactly zero gain. Match the original ID tie-breaking.
+        for(uint32_t id:result.candidates) {
+            if(result.representatives.size()==options.budget)break;
+            if(!selected[id]) {accept(id);checkpoint(result.representatives.size());}
         }
         result.metrics["lazy_gain_refreshes"] = refreshes;
         result.metrics["naive_gain_evaluations"] = double(pool_size)*options.budget;
-        result.metrics["actual_gain_evaluations"] = pool_size + refreshes;
+        result.metrics["actual_gain_evaluations"] = initial_evaluations + refreshes;
+        result.metrics["lazy_refresh_batches"]=batches;
+        result.metrics["single_candidate_batches"]=single_batches;
     } else if (options.method == "random") {
         auto order = allIds(n); std::shuffle(order.begin(), order.end(), rng);
         for (uint32_t i = 0; i < options.budget; ++i) accept(order[i]);
@@ -425,6 +646,9 @@ BudgetResult indexedBudget(const SketchDataset& data, const BudgetOptions& optio
     result.metrics["algorithm_seconds"] = omp_get_wtime()-started;
     result.metrics["representatives"] = result.representatives.size();
     result.metrics["candidate_count"] = result.candidates.size();
+    result.metrics["accepted_query_reuses"]=reused_queries;
+    result.metrics["constant_candidate_accepts"]=constant_accepts;
+    result.metrics["duplicate_zero_gain_accepts"]=duplicate_accepts;
     result.metrics["distance_matrix_entries"] = 0;
     return result;
 }

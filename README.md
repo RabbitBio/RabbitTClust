@@ -76,7 +76,11 @@ Source builds also provide `clust-budget` for selecting a fixed number of real r
 
 Facility Location uses **all input genomes as candidates by default** (`--candidates 0`). Use `--candidates 4000` to explicitly limit the pool, or `--candidate-list` to supply a fixed pool. With the default full pool, candidate sampling is skipped and `--selection-seed` does not change the selection for a fixed Sketch dataset.
 
-For controlled method studies, `clust-budget --candidate-policy` separates candidate sampling from `--balance`; `--candidate-list` freezes candidates, and `--pool-coverage` measures their coverage ceiling by reusing initial queries. `clust-strict --order` varies members after the same anchor. See the [proofs, complexity, research boundaries, and examples](benchmark/233_methods/METHODS_zh.md) and [controlled 233 protocol](benchmark/233_methods/PROTOCOL.md).
+Facility selection uses safe hash-wise gain bounds, adaptive lazy batches, same-round query reuse, identical-Sketch score sharing, and AVX-512 posting counts when supported by the build target. `--progress` reports selection checkpoints; `--eager-init`, `--fixed-lazy-batch`, `--no-query-reuse`, `--no-sketch-dedup`, and `--scalar-counting` support matched verification. See the [optimization study](benchmark/233_methods/FACILITY_OPTIMIZATION_zh.md).
+
+Measured OpenMP and NUMA settings for the dual-socket 233 experiment, including unsuccessful follow-up code optimizations, are documented in the [follow-up performance study](benchmark/233_methods/FACILITY_REFINEMENT_zh.md).
+
+For controlled method studies, `clust-budget --candidate-policy` separates candidate sampling from `--balance`; `--candidate-list` freezes candidates, and `--pool-coverage` measures their coverage ceiling. `clust-strict --order` varies members after the same anchor. See the [proofs, complexity, research boundaries, and examples](benchmark/233_methods/METHODS_zh.md) and [controlled 233 protocol](benchmark/233_methods/PROTOCOL.md).
 
 ### Sketch selection
 

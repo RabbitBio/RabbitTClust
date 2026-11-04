@@ -36,6 +36,10 @@ class MethodControls(unittest.TestCase):
                 self.assertEqual(default,actual)
             # Balance changes weights, but must not reduce the default pool.
             run('weighted',['--load-sketch',cache,'--balance','1'])
+            eager=run('eager',['--load-sketch',cache,'--eager-init','--fixed-lazy-batch',
+                '--no-query-reuse','--scalar-counting','--no-sketch-dedup','--progress'])
+            self.assertEqual(default,eager)
+            self.assertTrue((root/'default.progress.tsv').exists())
 
     def test_fixed_pool_and_invalid_controls(self):
         with tempfile.TemporaryDirectory() as tmp:

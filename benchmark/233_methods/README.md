@@ -2,6 +2,8 @@
 
 主文档：[方法定义、证明和创新边界](METHODS_zh.md)。
 
+全候选的计算优化另见 [优化说明](FACILITY_OPTIMIZATION_zh.md)，独立实验入口为 `optimize_facility.py`，不覆盖本目录此前45+1个任务。
+
 当前 `clust-budget` 默认使用全部输入作为候选（`--candidates 0`）。本目录已完成的实验保留原来的候选数量，4,000 候选任务在脚本中显式指定 `--candidates 4000`；原实验二进制和结果不随默认值修改。
 
 - [预先固定的主实验协议](PROTOCOL.md)：45个生产任务。
@@ -23,6 +25,8 @@ python benchmark/233_methods/test_cli.py
 ```
 
 Python依赖来自 `experiments/RabbitTClust_233_20261102/venv`；建议 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`。原生运行自行传入64线程，小子集8线程。新构建配置为Release、USE_GREEDY=ON、USE_DEBUG=OFF、USE_RABBITFX=OFF、BUILD_TESTING=ON。
+
+全候选Facility Location的后续CPU/NUMA配置对照及阴性试验见 [第二轮性能试验](FACILITY_REFINEMENT_zh.md)。该轮保留上一版算法实现，独立记录运行配置的收益。
 
 `test_cli.py` 默认检查仓库根目录 `clust-budget` 所在的构建目录，也可通过 `RABBITTCLUST_TEST_BUILD=/path/to/build` 指定待验证的构建。其全候选默认值测试面向当前版本。
 
