@@ -13,6 +13,7 @@ int main(int argc, char **argv) {
         // of the production builder's quality-default migration.
         o.batch_matching = "whole"; o.representative_consensus = false;
         o.rescue_anchor_scale = 0; o.terminal_window = 0;
+        o.endpoint_search = false; o.preserve_evidence = false;
         rabbitgraph::probe(argv[1], argv[2], argv[3], o);
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n'; return 1;

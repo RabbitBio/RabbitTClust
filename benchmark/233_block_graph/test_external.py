@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from external_benchmark import convert, measured, environment, legacy_command
+from external_benchmark import convert, measured, environment, legacy_command, historical_search_command
 from external_quality import gfa, maf, pangraph, score
 from external_reconstruct import check_fasta
 
@@ -21,7 +21,8 @@ class ExternalTests(unittest.TestCase):
         old = ['native', '-i', 'input.list', '-o', 'graph']
         with patch('external_benchmark._supports_explicit_legacy_defaults', return_value=False):
             self.assertEqual(legacy_command(old), old)
-        with patch('external_benchmark._supports_explicit_legacy_defaults', return_value=True):
+        with patch('external_benchmark._supports_explicit_legacy_defaults', return_value=True), \
+                patch('external_benchmark._native_help', return_value='--no-representative-consensus'):
             command = legacy_command(old)
             self.assertIn('--no-representative-consensus', command)
             self.assertEqual(command[command.index('--sketch') + 1], 'none')
@@ -32,6 +33,23 @@ class ExternalTests(unittest.TestCase):
                               '--batch-matching', 'verified', '--rescue-anchor-scale', '8',
                               '--terminal-window', '64', '--sketch-bins', '64']
             self.assertEqual(legacy_command(explicit), explicit)
+
+    def test_historical_search_profiles_do_not_inherit_new_defaults(self):
+        command = ['native', '-i', 'input.list', '-o', 'graph']
+        with patch('external_benchmark._native_help', return_value='old help'):
+            self.assertEqual(historical_search_command(command), command)
+        with patch('external_benchmark._native_help', return_value='--no-endpoint-search'):
+            self.assertEqual(historical_search_command(command), command + ['--no-endpoint-search'])
+        with patch('external_benchmark._native_help',
+                   return_value='--no-endpoint-search --no-preserve-evidence'):
+            self.assertEqual(historical_search_command(command),
+                             command + ['--no-endpoint-search', '--no-preserve-evidence'])
+            endpoint = command + ['--endpoint-search']
+            self.assertEqual(historical_search_command(endpoint), endpoint + ['--no-preserve-evidence'])
+            preserved = endpoint + ['--preserve-evidence']
+            self.assertEqual(historical_search_command(preserved), preserved)
+            self.assertEqual(historical_search_command(historical_search_command(command)),
+                             historical_search_command(command))
 
     def test_hybrid_tool_threads_are_not_pinned_to_master_cpu(self):
         binary = pathlib.Path('/isolated/bin/tool')

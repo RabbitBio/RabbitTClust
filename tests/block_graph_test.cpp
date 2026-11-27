@@ -359,7 +359,9 @@ int main() {
         require(defaults.sketch == "bindash" && defaults.sketch_bins == 64 &&
                 defaults.batch_matching == "verified" && defaults.rescue_anchor_scale == 8 &&
                 defaults.terminal_window == 64 && defaults.terminal_identity == .8 &&
-                defaults.representative_consensus && !defaults.min_span_tiles,
+                defaults.representative_consensus && !defaults.min_span_tiles &&
+                defaults.endpoint_search && defaults.preserve_evidence &&
+                !defaults.context_rescue && !defaults.postcommit_recheck,
                 "validated quality pipeline defaults changed");
         std::string fixture;
         for (unsigned i = 0; i < 6000; ++i) fixture += "ACGT"[rng() % 4];

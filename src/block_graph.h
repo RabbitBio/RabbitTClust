@@ -14,6 +14,10 @@ struct Options {
     uint32_t min_match = 128, min_anchors = 3, max_postings = 64, candidates = 8;
     bool min_span_tiles = false; // Optional min-match-aware working partition; no relaxed acceptance.
     bool representative_consensus = true; // Substitution consensus; stored coordinates unchanged.
+    bool postcommit_recheck = false; // One bounded recovery pass on proposal-covered private singletons.
+    bool context_rescue = false; // Historical observed-member contexts; no graph-branch concatenation.
+    bool endpoint_search = true; // Bounded anchored endpoint proposals after maximal extension fails.
+    bool preserve_evidence = true; // Keep pre-extension candidates/gaps; select after collection.
     uint32_t max_edits = 128;
     double identity = .95;
     bool verify = true, within_batch = true, compact_paths = false;
@@ -28,6 +32,7 @@ struct Options {
     // Never alter production matches, representatives, indexes or paths.
     std::string snapshot_probe;
     uint32_t rescue_anchor_scale = 8; // Dense search on uncovered gaps only; 0 disables.
+    std::string rescue_postings = "shared"; // Dense-only capacity: shared, target, expanded.
     uint32_t terminal_window = 64; // Shared local flank guard; 0 disables.
     double terminal_identity = .8;
     std::string batch_matching = "verified";

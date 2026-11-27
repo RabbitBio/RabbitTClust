@@ -86,10 +86,16 @@ Its positional index adapts MST/greedy's touched/epoch candidate counting, with
 deterministic parallel index shards and verified identical-query reuse.
 The quality-oriented default uses actual RabbitSketch **BinDash (64 bins)**,
 verified batch-local projection, dense gap rescue (scale 8), terminal checks
-(64 columns, identity 0.8), and substitution consensus of accepted members.
+(64 columns, identity 0.8), substitution consensus of accepted members, and
+anchored endpoint search with evidence preservation. Original verified candidates
+and their dense-gap search opportunities are retained until joint selection.
 Stored representative coordinates and exact sequence reconstruction are retained.
-This is the best validated Recall/F1 configuration, not a claim of highest
-Precision or 98% recall. See the [current results and explicit ablation switches](benchmark/233_block_graph/README.md#current-default-pipeline-2026-11-27).
+This validated configuration improves Recall/F1 over the previous default;
+it is not a claim of highest Precision or 98% recall. See the [current results and explicit ablation switches](benchmark/233_block_graph/README.md#current-default-pipeline-2026-11-27).
+`--no-endpoint-search` restores the previous endpoint-disabled profile (and
+implicitly disables evidence preservation unless explicitly requested).
+`--no-preserve-evidence` selects the earlier endpoint-only ablation.
+Context rescue and postcommit recheck remain optional and default-off.
 `--sketch kssd` selects the alternative local Sketch backend. Clustering defaults
 are unchanged; positional anchors and alignment still verify matches.
 It is a research prototype; species labels and lossless reconstruction do not establish local homology accuracy.

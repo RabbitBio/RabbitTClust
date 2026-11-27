@@ -28,6 +28,9 @@ def run_legacy(command, **kwargs):
             if option not in command:command.extend([option,value])
         if not any(flag in command for flag in ['--representative-consensus','--no-representative-consensus']):
             command.append('--no-representative-consensus')
+        for option in ['endpoint-search','preserve-evidence']:
+            if not any(flag in command for flag in ['--'+option,'--no-'+option]):
+                command.append('--no-'+option)
     return subprocess.run(command, **kwargs)
 
 def rc(s):return s.translate(COMP)[::-1]
@@ -215,7 +218,7 @@ def batch_local_checks(binary,root):
                 chains+=1
                 assert int(row['support'])>=3 and int(row['rank'])>=1
             if row['cigar']=='.':continue
-            q=origins[row['query']][int(row['qb']):int(row['qe'])]
+            q=origins[row.get('coordinate_query',row['query'])][int(row['qb']):int(row['qe'])]
             r=origins[row['target_space']+row['block']][int(row['rb']):int(row['re'])]
             if row['strand']=='-':q=rc(q)
             qp=rp=0
@@ -378,7 +381,8 @@ def default_pipeline_checks(binary,root,listing,sequences):
              '--sketch-k','20','--sketch-bins','64','--sketch-candidates','16',
              '--sketch-postings','256','--batch-matching','verified',
              '--rescue-anchor-scale','8','--terminal-window','64',
-             '--terminal-identity','.8','--representative-consensus']
+             '--terminal-identity','.8','--representative-consensus','--rescue-postings','shared',
+             '--endpoint-search','--preserve-evidence']
     base=[binary,'-i',str(listing),'-t','2']
     subprocess.run(base+['-o',str(default)],check=True,capture_output=True)
     subprocess.run(base+['-o',str(explicit)]+quality,check=True,capture_output=True)
@@ -387,9 +391,119 @@ def default_pipeline_checks(binary,root,listing,sequences):
     assert read_graph(default,False)[0]==dict(enumerate(sequences))
     expected={'sketch_backend':1,'sketch_bins':64,'batch_matching':2,
               'rescue_anchor_scale':8,'terminal_window':64,'terminal_identity':.8,
-              'representative_consensus':1,'min_span_tiles':0,'verified':1}
+              'representative_consensus':1,'postcommit_recheck':0,'context_rescue':0,
+              'endpoint_search':1,'preserve_evidence':1,'rescue_posting_mode':0,
+              'min_span_tiles':0,'verified':1}
     for key,value in expected.items():assert metrics(default)[key]==value,(key,metrics(default)[key],value)
     assert 'matching_reference\tsubstitution-consensus' in (default/'format.tsv').read_text()
+    disabled=root/'postcommit_disabled'
+    subprocess.run(base+['-o',str(disabled),'--no-postcommit-recheck'],check=True,capture_output=True)
+    same_exports(default,disabled,exports)
+    rechecked=[]
+    for threads in [1,4]:
+        folder=root/f'postcommit_enabled_{threads}'
+        subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                        '--postcommit-recheck'],check=True,capture_output=True)
+        assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+        assert metrics(folder)['postcommit_recheck']==1
+        rechecked.append(folder)
+    same_exports(*rechecked,exports)
+    traced=root/'postcommit_enabled_traced'
+    subprocess.run(base+['-o',str(traced),'--postcommit-recheck','--trace-search'],check=True,capture_output=True)
+    same_exports(rechecked[0],traced,exports)
+    context_off=root/'context_disabled'
+    subprocess.run(base+['-o',str(context_off),'--no-context-rescue'],check=True,capture_output=True)
+    same_exports(default,context_off,exports)
+    single=root/'context_single_batch'
+    subprocess.run(base+['-o',str(single),'--context-rescue'],check=True,capture_output=True)
+    same_exports(default,single,exports)
+    assert metrics(single)['context_queries']==0
+    contexts=[]
+    for threads in [1,4]:
+        folder=root/f'context_enabled_{threads}'
+        subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                        '--batch','2','--context-rescue'],check=True,capture_output=True)
+        assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+        assert metrics(folder)['context_rescue']==1 and metrics(folder)['context_windows']>0
+        contexts.append(folder)
+    same_exports(*contexts,exports)
+    endpoint_off=root/'endpoint_disabled'
+    subprocess.run(base+['-o',str(endpoint_off),'--no-endpoint-search'],check=True,capture_output=True)
+    assert metrics(endpoint_off)['endpoint_search']==0
+    assert metrics(endpoint_off)['preserve_evidence']==0
+    assert read_graph(endpoint_off,False)[0]==dict(enumerate(sequences))
+    both_off=root/'endpoint_and_evidence_disabled'
+    subprocess.run(base+['-o',str(both_off),'--no-endpoint-search','--no-preserve-evidence'],
+                   check=True,capture_output=True)
+    same_exports(endpoint_off,both_off,exports)
+    endpoints=[]
+    for threads in [1,4]:
+        folder=root/f'endpoint_enabled_{threads}'
+        subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                        '--endpoint-search','--no-preserve-evidence'],check=True,capture_output=True)
+        assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+        assert metrics(folder)['endpoint_search']==1
+        assert metrics(folder)['preserve_evidence']==0
+        endpoints.append(folder)
+    same_exports(*endpoints,exports)
+    endpoint_trace=root/'endpoint_traced'
+    subprocess.run(base+['-o',str(endpoint_trace),'--endpoint-search','--no-preserve-evidence','--trace-search'],
+                   check=True,capture_output=True)
+    same_exports(endpoints[0],endpoint_trace,exports)
+    evidence_off=root/'evidence_disabled'
+    subprocess.run(base+['-o',str(evidence_off),'--no-preserve-evidence'],
+                   check=True,capture_output=True)
+    same_exports(endpoints[0],evidence_off,exports)
+    endpoint_evidence_off=root/'endpoint_evidence_disabled'
+    subprocess.run(base+['-o',str(endpoint_evidence_off),'--endpoint-search',
+                        '--no-preserve-evidence'],check=True,capture_output=True)
+    same_exports(endpoints[0],endpoint_evidence_off,exports)
+    evidence_outputs=[]
+    for threads in [1,4]:
+        folder=root/f'evidence_enabled_{threads}'
+        subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                        '--endpoint-search','--preserve-evidence'],check=True,capture_output=True)
+        assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+        measured=metrics(folder)
+        assert measured['endpoint_search']==1 and measured['preserve_evidence']==1
+        assert measured['verified']==1
+        evidence_outputs.append(folder)
+    same_exports(*evidence_outputs,exports)
+    same_exports(default,evidence_outputs[0],exports)
+    evidence_trace=root/'evidence_traced'
+    subprocess.run(base+['-o',str(evidence_trace),'--endpoint-search','--preserve-evidence',
+                        '--trace-search'],check=True,capture_output=True)
+    same_exports(evidence_outputs[0],evidence_trace,exports)
+    assert read_graph(evidence_trace,False)[0]==dict(enumerate(sequences))
+    for mode,number in [('target',1),('expanded',2)]:
+        posting_outputs=[]
+        for threads in [1,4]:
+            folder=root/f'posting_{mode}_{threads}'
+            subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                            '--rescue-postings',mode,'--trace-search'],check=True,capture_output=True)
+            assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+            m=metrics(folder)
+            assert m['rescue_posting_mode']==number
+            assert m['dense_postings_kept']>=m['dense_postings_shared']
+            assert m['dense_postings_kept']<=m['dense_postings_offered']
+            posting_outputs.append(folder)
+        same_exports(*posting_outputs,exports)
+    combined=root/'context_and_recheck'
+    subprocess.run(base+['-o',str(combined),'--batch','2','--context-rescue','--postcommit-recheck','--endpoint-search'],
+                   check=True,capture_output=True)
+    assert read_graph(combined,False)[0]==dict(enumerate(sequences))
+    combined_evidence=[]
+    for threads in [1,4]:
+        folder=root/f'context_recheck_evidence_{threads}'
+        subprocess.run([binary,'-i',str(listing),'-o',str(folder),'-t',str(threads),
+                        '--batch','2','--context-rescue','--postcommit-recheck',
+                        '--endpoint-search','--preserve-evidence'],check=True,capture_output=True)
+        assert read_graph(folder,False)[0]==dict(enumerate(sequences))
+        measured=metrics(folder)
+        for flag in ['context_rescue','postcommit_recheck','endpoint_search','preserve_evidence','verified']:
+            assert measured[flag]==1,(flag,measured[flag])
+        combined_evidence.append(folder)
+    same_exports(*combined_evidence,exports)
     # Explicit disabling affects only consensus; it must not erase the other
     # quality defaults or mislabel stored-reference metadata during expansion.
     off=root/'quality_consensus_off';expanded=root/'quality_consensus_off_expanded'
@@ -402,12 +516,17 @@ def default_pipeline_checks(binary,root,listing,sequences):
     subprocess.run([binary,'--expand',str(off),'-o',str(expanded),'-t','2'],check=True,capture_output=True)
     same_exports(off,expanded,exports)
     assert 'matching_reference\tactual-representative' in (expanded/'format.tsv').read_text()
-    # Dependent options do not silently disappear when a conflicting explicit
-    # mode is requested; callers must state the intended ablation completely.
+    # Explicitly requested dependent options do not silently disappear when a
+    # conflicting mode is requested. Only implicit evidence follows endpoint off.
     for name,flags in [('whole',['--batch-matching','whole']),
                        ('local',['--batch-matching','local']),
                        ('none',['--sketch','none']),
-                       ('dense',['--anchor-scale','8'])]:
+                       ('dense',['--anchor-scale','8']),
+                       ('recheck_without_batch',['--postcommit-recheck','--no-within-batch']),
+                       ('evidence_without_endpoint',['--no-endpoint-search','--preserve-evidence']),
+                       ('evidence_endpoint_disabled',['--endpoint-search','--preserve-evidence',
+                                                      '--no-endpoint-search']),
+                       ('context_too_small',['--context-rescue','--max-tile','256'])]:
         result=subprocess.run(base+['-o',str(root/('invalid_default_'+name))]+flags,capture_output=True)
         assert result.returncode!=0,(name,'incompatible quality options accepted')
     print('default quality profile, explicit consensus opt-out and option compatibility passed')
@@ -473,7 +592,7 @@ def main():
                 with (traced/'trace_search.tsv').open() as f:
                     for row in csv.DictReader(f,delimiter='\t'):
                         stages[row['stage']]+=1
-                        q=origins[row['query']][int(row['qb']):int(row['qe'])]
+                        q=origins[row.get('coordinate_query',row['query'])][int(row['qb']):int(row['qe'])]
                         # Query-level failures have no target (UINT32_MAX),
                         # e.g. query_short/query_ambiguous/sketch_empty.
                         if int(row['block']) == 2**32-1:

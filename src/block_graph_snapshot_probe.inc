@@ -84,21 +84,47 @@ struct SnapshotProbe {
                                         "snapshot diagnostic query limit exceeded");
         SearchScratch scratch;Work work;SearchTrace normalTrace;
         auto mode=before==NONE ? SearchMode::Path : SearchMode::Proposals;
-        auto normal=search(sequence,reps,index,exact,o,work,scratch,before,mode,&normalTrace,&sketches,&sketcher);
-        normal=rescueGaps(sequence,std::move(normal),reps,exact,cached,sketches,sketcher,o,work,scratch,before,&normalTrace);
+        auto normal=searchWithRescue(sequence,reps,index,exact,cached,sketches,sketcher,
+                                    o,work,scratch,before,mode,&normalTrace);
         check(normal.size()==actual.size() && std::equal(normal.begin(),normal.end(),actual.begin(),equal),
               "shadow normal replay differs from actual snapshot result");
+        // Natural counterfactuals: identical sparse primary, gaps, shortlist,
+        // snapshot and chain budget; only dense posting allocation changes.
+        // No forced target, no new representative, no production mutation.
+        std::array<std::vector<Match>,3> capacityMatches;
+        std::array<SearchTrace,3> capacityTrace;
+        const char *capacityModes[]={"shared","target","expanded"};
+        for (size_t i=0;i<3;++i) {
+            auto options=o;options.rescue_postings=capacityModes[i];Work shadowWork;
+            capacityMatches[i]=searchWithRescue(sequence,reps,index,exact,cached,sketches,
+                sketcher,options,shadowWork,scratch,before,mode,&capacityTrace[i]);
+        }
+        // Isolate the previously observed endpoint-search substitutions too:
+        // rerun the full search on this same frozen representative library.
+        auto endpointOptions=o;endpointOptions.endpoint_search=true;endpointOptions.preserve_evidence=false;
+        Work endpointWork;SearchTrace endpointTrace;
+        auto endpointMatches=searchWithRescue(sequence,reps,index,exact,cached,sketches,
+            sketcher,endpointOptions,endpointWork,scratch,before,mode,&endpointTrace);
         for (const auto &r : found->second) {
             check(r.target<reps.size() && r.target<before && r.qb<r.qe && r.qe<=sequence.size() && r.rb<r.re &&
                   r.re<=reps[r.target].seq.size(), "snapshot request interval/visibility mismatch");
             ++done;trace(r,"normal",normalTrace);
             if (normal.empty())emit(r,"normal","empty");
             for (const auto &m : normal)emit(r,"normal","selected",&m);
+            const char *capacityLabels[]={"postings_shared","postings_target","postings_expanded"};
+            for (size_t i=0;i<3;++i) {
+                trace(r,capacityLabels[i],capacityTrace[i]);
+                if (capacityMatches[i].empty())emit(r,capacityLabels[i],"empty");
+                for (const auto &m:capacityMatches[i])emit(r,capacityLabels[i],"selected",&m);
+                split(r,capacityLabels[i],sequence,reps,capacityMatches[i]);
+            }
+            trace(r,"endpoints_on",endpointTrace);
+            if (endpointMatches.empty())emit(r,"endpoints_on","empty");
+            for (const auto &m:endpointMatches)emit(r,"endpoints_on","selected",&m);
+            split(r,"endpoints_on",sequence,reps,endpointMatches);
             SearchTrace forcedTrace;Work forcedWork;
-            auto forced=search(sequence,reps,index,exact,o,forcedWork,scratch,before,mode,&forcedTrace,
-                               &sketches,&sketcher,r.target);
-            forced=rescueGaps(sequence,std::move(forced),reps,exact,cached,sketches,sketcher,o,
-                              forcedWork,scratch,before,&forcedTrace,r.target);
+            auto forced=searchWithRescue(sequence,reps,index,exact,cached,sketches,sketcher,o,
+                                        forcedWork,scratch,before,mode,&forcedTrace,r.target);
             trace(r,"forced",forcedTrace);
             if (forced.empty())emit(r,"forced","empty");
             for (const auto &m : forced)emit(r,"forced","selected",&m);

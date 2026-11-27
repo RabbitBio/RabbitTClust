@@ -26,10 +26,34 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 @functools.lru_cache(maxsize=None)
+def _native_help(binary):
+    result = subprocess.run([str(binary), '--help'], capture_output=True, text=True, check=True)
+    return result.stdout
+
+
 def _supports_explicit_legacy_defaults(binary):
     """Old frozen executables predate the opt-out flag; do not pass it to them."""
-    result = subprocess.run([str(binary), '--help'], capture_output=True, text=True, check=True)
-    return '--no-representative-consensus' in result.stdout
+    return '--no-representative-consensus' in _native_help(str(binary))
+
+
+def historical_search_command(command):
+    """Freeze omitted endpoint/evidence switches to their historical off values.
+
+    Explicit arm switches always win. Check each frozen executable's help so an
+    old baseline is never passed an opt-out that did not exist in that release.
+    This is a benchmark adapter, not the current production quality preset.
+    """
+    command = list(map(str, command))
+    explicit = {arg.split('=', 1)[0] for arg in command}
+    help_text = _native_help(command[0])
+    for positive, negative in (('--endpoint-search', '--no-endpoint-search'),
+                               ('--preserve-evidence', '--no-preserve-evidence')):
+        if positive not in explicit and negative not in explicit and negative in help_text:
+            # An explicit preserve request relies on endpoint search being on.
+            if positive == '--endpoint-search' and '--preserve-evidence' in explicit:
+                continue
+            command.append(negative)
+    return command
 
 
 def legacy_command(command):
@@ -50,7 +74,7 @@ def legacy_command(command):
     if not any(arg.split('=', 1)[0] in ('--representative-consensus',
                                        '--no-representative-consensus') for arg in command):
         command.append('--no-representative-consensus')
-    return command
+    return historical_search_command(command)
 COMP = str.maketrans('ACGTRYSWKMBDHVN', 'TGCAYRSWMKVHDBN')
 
 

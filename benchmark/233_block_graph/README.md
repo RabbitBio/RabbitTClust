@@ -10,8 +10,8 @@ including the measured batch/order sensitivity and output fragmentation.
 
 ## Current default pipeline (2026-11-27)
 
-The current defaults select the **best validated Recall/F1 combination**, not
-the configuration with the highest Precision alone. No new data-specific
+The current defaults select the **validated evidence-preserving profile**,
+improving Recall/F1 over the previous default, not maximizing Precision alone. No new data-specific
 thresholds, input sorting or changes to the graph format are introduced here.
 Each FASTA record is one input unit, in the supplied order.
 
@@ -28,19 +28,27 @@ This now enables the following quality settings without extra flags:
 --batch-matching verified --rescue-anchor-scale 8
 --terminal-window 64 --terminal-identity 0.8
 --representative-consensus
+--endpoint-search --preserve-evidence
 ```
 
 The remaining matching parameters stay at k=19, anchor scale=64, tile scale=1024,
 maximum tile=4096, minimum match=128, minimum anchors=3, positional posting cap=64,
 candidate chains=8, identity=0.95 and maximum edits=128. Threads remain 8;
-`--compact-paths`, `--min-span-tiles`, and post-build coalescing remain opt-in.
+`--compact-paths`, `--min-span-tiles`, `--context-rescue`,
+`--postcommit-recheck`, and post-build coalescing remain opt-in.
+Dense posting allocation stays `--rescue-postings shared`.
 BinDash's 64 x 16-bit packed signature is **128 bytes**, excluding index overhead;
 explicit `--sketch-bins 4096` still provides an 8 KiB packed signature.
 
 Processing is: working tiles -> BinDash inverted-index candidates -> sparse
-anchors and direct local alignment -> dense rescue of uncovered gaps -> verified
-batch-local projection -> disjoint interval selection and preserved exclusive
-CIGAR slices -> batch commit and index refresh -> lossless block/path export.
+anchors and direct local alignment -> anchored endpoint alternatives while
+preserving the original verified candidates -> dense rescue scheduled from
+original sparse coverage -> joint candidate collection -> verified batch-local
+projection -> disjoint interval selection and preserved exclusive CIGAR slices
+-> batch commit and index refresh -> lossless block/path export.
+Evidence preservation prevents provisional endpoint expansion from cancelling
+the original dense-gap searches; it does not permanently lock old mappings or
+guarantee that every original correspondence survives final selection.
 Minimum discovery length is checked on the final aligned interval, not just its
 exact seed core. Short children of an accepted projection must preserve every
 composed homology column under direct verification.
@@ -52,24 +60,83 @@ Prior-batch profiles are immutable during parallel queries. Changed consensus
 Sketch signatures and seed caches are refreshed between batches. This improves
 Recall/F1 in the completed comparisons, but slightly lowers Precision.
 
-| Public ALF dataset | Earlier native P / R / F1 (%) | Current default P / R / F1 (%) | PanGraph P / R / F1 (%) |
-| --- | --- | --- | --- |
-| PAM3, development | 99.721 / 91.777 / 95.584 | 99.714 / 94.108 / 96.830 | 99.840 / 99.893 / 99.867 |
-| PAM9, held-out before scoring | 99.278 / 65.890 / 79.209 | 99.252 / 70.449 / 82.406 | 99.232 / 96.180 / 97.682 |
+| Public ALF dataset | Earlier native P / R / F1 (%) | Previous default P / R / F1 (%) | Current default profile P / R / F1 (%) | PanGraph P / R / F1 (%) |
+| --- | --- | --- | --- | --- |
+| PAM3, development | 99.721 / 91.777 / 95.584 | 99.714 / 94.108 / 96.830 | 99.675 / 94.803 / 97.178 | 99.840 / 99.893 / 99.867 |
+| PAM9, originally held-out before first scoring | 99.278 / 65.890 / 79.209 | 99.252 / 70.449 / 82.406 | 99.107 / 72.806 / 83.945 | 99.232 / 96.180 / 97.682 |
 
 PAM labels are simulator parameters, **not measured nucleotide divergence**.
-On the fixed real100 panel (all 4,950 sequence pairs), the current configuration
-has 98.569% of its correspondence pairs supported by PanGraph, covers 95.026% of
-PanGraph pairs, and has Jaccard 93.733%. These are **agreement**, not truth-based
-Precision/Recall. The measured build took 12.42 s and 1.441 GiB, versus the earlier
-native baseline's 7.85 s and 1.215 GiB in the paired run. Both reconstructed all
-100 records exactly. The prior PanGraph run took 6,494 s and 12.229 GiB; this is
-not an equal-accuracy speedup claim. **98% recall has not been achieved.**
+Both ALF datasets have now informed development; these results are not fresh
+independent final validation. On the fixed real100 panel (all 4,950 sequence
+pairs), the selected profile has 98.443% of its correspondence pairs supported
+by PanGraph, covers 95.437% of PanGraph pairs, and has Jaccard 94.018%. These are
+**agreement**, not truth-based Precision/Recall. Its measured four-thread build
+took 27.52 s and 1.131 GiB, versus the previous default's 22.15 s and 1.116 GiB
+in the same frozen evidence experiment. Both reconstructed all 100 records
+exactly. The prior PanGraph run took 6,494 s and 12.229 GiB; this is not an
+equal-accuracy speedup claim. **98% recall has not been achieved.**
+
+These frozen construction timings use `--compact-paths`, as recorded in their
+protocols; ordinary CLI invocation still materializes occurrence/edge exports.
+Compact versus expanded output does not change the encoded correspondences,
+but their export time and output size should not be mixed in performance tables.
+
+For provenance, the earlier consensus-default comparison reported 12.42 s /
+1.441 GiB against the earlier native baseline's 7.85 s / 1.215 GiB, with exact
+reconstruction of all 100 records. Those are separate historical runs of the
+endpoint-disabled profiles, not timings for the current default.
 
 Results above come from completed, explicitly configured runs, not a new tuning
 experiment. Large input datasets, graphs, external tool binaries and local run
 directories are not shipped in Git. The source evaluation scripts are included;
 the historical sections below describe their original frozen configurations.
+The [evidence-preservation experiment](#preserve-evidence-before-endpoint-selection-2026-11-27)
+reports the full before/after results, lost as well as added correspondences,
+and the frozen pre-promotion binary hash. Promoting that selected profile does
+not change its thresholds, Sketch settings, graph format or input order.
+
+The default and its two opt-outs are:
+
+- No extra flags: endpoint search and evidence preservation are both enabled.
+- `--no-preserve-evidence`: endpoint-only search, without the evidence-flow repair.
+- `--no-endpoint-search`: the previous endpoint-disabled profile; preservation
+  is also disabled when no preservation flag was explicitly supplied.
+
+An explicit contradictory request, `--no-endpoint-search --preserve-evidence`,
+is rejected. Use `--no-endpoint-search --no-preserve-evidence` to spell out the
+previous profile fully. Context rescue and postcommit recheck are not promoted.
+
+### Default-promotion release checks
+
+The promoted build passed all **20 block-graph CTests**, including ordinary
+defaults versus the fully explicit profile, 1/4-thread equivalence, exact
+reconstruction, tracing, opt-outs and contradictory-option rejection.
+The release executable SHA256 is
+`dbd3e3a6d661b31f76cd31fcafcad5c20afde72e369e0d1006f69f2664f12fad`.
+
+`default_release_check.py` additionally completed nine builds: ordinary defaults,
+`--no-endpoint-search`, and `--no-preserve-evidence` on each existing PAM3, PAM9
+and real100 input. Every decoded block/interval-path SHA256 matches the previously
+scored preserved, old-default or endpoint-only graph respectively. The frozen
+graphs used compact output; the new ordinary invocations materialize occurrences
+and edges, which are independently decoded to reconstruct every input record in
+every arm (including all 100 real records / 478,917,863 bp). CTest separately
+checks equality of all four exports for equivalent explicit/default invocations.
+
+This validates default migration, not a new accuracy measurement. The existing
+quality scores above apply through exact canonical-output equivalence; no new
+PanGraph run or parameter selection was performed. Local generated artifact:
+`default_release_20261127/complete.json`; large artifacts are not included in Git.
+
+```bash
+ctest --test-dir build-block-recall -R block-graph --output-on-failure -j 4
+python3 -B benchmark/233_block_graph/default_release_check.py \
+  --binary build-block-recall/block-graph \
+  --experiment /path/to/completed-evidence-pam3 \
+  --experiment /path/to/completed-evidence-pam9 \
+  --experiment /path/to/completed-evidence-real100 \
+  --output /path/to/new-release-check
+```
 
 For independent ablations, use `--no-representative-consensus`,
 `--rescue-anchor-scale 0`, or `--terminal-window 0` explicitly. Invalid combinations
@@ -83,13 +150,512 @@ build-block/block-graph -i genomes.list -o /path/to/no-sketch \
 # Former whole-residual profile (current core fixes still apply):
 build-block/block-graph -i genomes.list -o /path/to/legacy-profile \
   --sketch none --batch-matching whole --rescue-anchor-scale 0 \
-  --terminal-window 0 --no-representative-consensus
+  --terminal-window 0 --no-representative-consensus \
+  --no-endpoint-search --no-preserve-evidence
 ```
 
 `--batch-matching local` also requires `--no-representative-consensus`.
 If reducing primary anchor scale to 8 or below, disable rescue or explicitly
 choose a smaller positive rescue scale. Frozen benchmark launchers preserve their
 historical explicit profiles rather than inheriting these new defaults.
+
+## Optional post-local-commit recovery
+
+`--postcommit-recheck` enables one bounded recovery round; it is **off by
+default** (`--no-postcommit-recheck` explicitly disables it). It requires verified
+within-batch matching. Sketch, anchor, minimum-length, edit and terminal
+acceptance settings are unchanged. It is not a graph-wide representative merge.
+
+The trigger uses construction state only: a provisional local candidate covered
+part of an interval, but local commit left that interval in a newly created
+private representative. The first implementation further requires that root to
+have exactly one actual occurrence in the batch. Exact-deduplicated occurrences
+and roots supporting other placements are protected. Queries shorter than the
+existing minimum match or containing ambiguous DNA are not rescued by lowering
+thresholds.
+
+All query roots are excluded from the target pool. Existing snapshot indexes
+(including member seeds) are reused; only stable new targets get temporary
+indexes. The old and new pools each use the existing per-search candidate budget,
+so this **adds computation**, not a free second use of the same budget. New
+targets retain the provisional distinct-residual substitution consensus from
+local commit during this read-only round. An overlapping failed direct projection
+suppresses that entire target for the query if its matching consensus has not
+changed; this conservative rule can itself miss alternative loci on that target.
+
+After normal sparse search, dense gap rescue and direct verification, accepted
+parts replace only the private query placement. Unverified tails remain private.
+Superseded new representatives are retired before persistent index updates;
+only this batch's IDs are compacted. Historical IDs, already established shared
+placements and previously written paths are never edited. Ordinary occurrence
+voting, variant seeds, cuts and path output then run once. Trace output keeps
+retired provisional origins under a separate batch-qualified namespace.
+
+`metrics.tsv` reports eligibility, protected shared roots, suppressed failed
+targets, recovered query span, retired roots, private tails, alignment work and
+phase/index time under `postcommit_*`. Recovered query span includes complete
+accepted query intervals: it is **not** a count of newly correct homology pairs.
+Temporary index metadata still scales with the total representative count even
+though historical sequences are not rescanned; assess memory before large runs.
+
+`postcommit_ablation.py` compares a frozen released binary, disabled candidate
+and enabled candidate on an existing prepared public ALF dataset. It checks exact
+disabled equivalence, reconstruction, coordinate P/R/F1, full build cost and
+optional 1/4-thread identity. It never generates data, uses truth during graph
+construction, or automatically tunes parameters. PAM3/PAM9 have already been
+observed and must not be called untouched validation.
+
+```bash
+python3 -B benchmark/233_block_graph/postcommit_ablation.py \
+  --baseline-binary /path/to/frozen/released-block-graph \
+  --dataset /path/to/prepared-public-ALF/dataset \
+  --output /path/to/new-recheck-ablation --threads 4 --thread-check
+```
+
+This feature does not implement cross-tile context or shared insertion columns.
+In particular, a query-only halo cannot expose target representatives omitted
+from the indexes for being shorter than `min-match`. Target context must come
+from one observed member's continuous path, not concatenated graph branches.
+
+### Frozen recheck ablation (2026-11-27)
+
+The candidate binary SHA-256 is
+`855f0b205b521ffd24c63139b623ee49094e9d6c0a9f690e9a5bc9b20f8a0b8e`.
+Construction was frozen before scoring: the released best profile, BinDash 64
+bins, substitution consensus, batch 32, and four threads; only the recovery
+switch differs. No new simulation, input reselection, threshold scan, or
+truth-assisted construction was used. Compact paths are enabled in all arms.
+
+| Existing public case | Recovery | Precision (%) | Recall (%) | F1 (%) | Full build (s) | Peak RSS (GiB) |
+|---|---|---:|---:|---:|---:|---:|
+| ALF PAM3 | off | 99.714250 | 94.108250 | 96.830178 | 1.90 | 0.1785 |
+| ALF PAM3 | on | 99.712927 | 94.222024 | 96.889743 | 1.94 | 0.1807 |
+| ALF PAM9 | off | 99.252052 | 70.448760 | 82.406017 | 2.39 | 0.2221 |
+| ALF PAM9 | on | 99.251767 | 70.619791 | 82.522809 | 2.44 | 0.2248 |
+
+PAM3 recovered 41 private roots / 14,016 query bases in the new phase, using
+154 extra alignment calls; PAM9 recovered 115 roots / 31,735 query bases using
+936 calls. Read-only interval-set differencing found 75,194 / 110,974 added
+correct pairs and 1,044 / 969 added false pairs respectively, with **zero removed
+pairs** in either case. Added-only precision is 98.6306% / 99.1344%, lower than
+the aggregate precision. These are final graph-wide differences, including any
+downstream query/consensus effects, not just the directly rechecked placements.
+Neither case establishes that the main recall deficit is resolved.
+
+The disabled candidate is graph-payload-identical to the released binary on
+both cases. Enabled one- and four-thread payloads are identical, and all arms
+passed independent complete reconstruction. The full block-graph regression
+suite passes 16/16 tests, including private-root retirement, reverse placement,
+unmatched tails, protection of shared roots, and failed-target suppression.
+Timings are single sequential runs on a shared host, not a speedup significance
+claim. These previously observed cases are development evidence, not untouched
+validation; this small conservative improvement does not justify a default
+change or a claim of 98% recall. Raw protocols, quality, metrics and payload
+hashes are in the local generated `postcommit_pam3_20261127/` and
+`postcommit_pam9_20261127/` directories.
+
+`postcommit_pair_delta.py` computes added/removed correct and false position
+pairs from the frozen coordinate exports without per-base expansion. It checks
+every pair and the totals against the original quality reports. Its four
+interval-arithmetic self-tests cover overlapping intervals, opposite-slope
+crossings, duplicates and trillion-base spans. Output is in
+`postcommit_pam3_delta_20261127/` and `postcommit_pam9_delta_20261127/`; construction
+never reads these files.
+
+`postcommit_real_ablation.py` reuses the same frozen binaries for the fixed
+100-record real dataset, checks released/disabled equivalence against the
+previous best graph, reconstructs every record in every arm, and compares all
+4,950 record pairs with the existing PanGraph graph. Such real-data values are
+**cross-tool agreement**, not ground-truth Precision/Recall.
+
+```bash
+python3 -B benchmark/233_block_graph/postcommit_real_ablation.py \
+  --experiment /path/to/completed-recheck-ablation \
+  --output /path/to/new-real100-ablation --threads 4 \
+  --baseline-analysis benchmark/233_block_graph/consensus_real100_20261127/candidate_analysis
+```
+
+The fixed real100 experiment completed all 4,950 pair comparisons. All three
+arms reconstructed all 100 records / 478,917,863 bases; the disabled payload
+also matches the previously published best graph exactly. Results (percentages
+below are agreement, not accuracy):
+
+| Real100 metric | Recovery off | Recovery on |
+|---|---:|---:|
+| Correspondences supported by PanGraph (%) | 98.568738 | 98.565892 |
+| PanGraph correspondences covered (%) | 95.026171 | 95.057087 |
+| Position-pair Jaccard (%) | 93.732824 | 93.760329 |
+| Full construction, 4 threads (s) | 21.60 | 21.92 |
+| Peak RSS (GiB) | 1.0862 | 1.0916 |
+
+The phase rechecked 437 private roots / 198,266 query bases, recovered 186 roots
+/ 56,061 bases, protected 423 shared roots, and made 1,090 additional alignment
+calls. Recovery itself took 0.352 s, including 0.183 s for temporary indexes.
+Whole-build timing includes this phase and export. Independent reconstruction
+took 6.83 / 6.90 s off/on; enabled coordinate extraction took 15.82 s and the
+two-candidate exhaustive agreement calculation took 173.10 s, separately from
+construction. Raw performance, full pair counts, input hashes and completion
+checks are in `postcommit_real100_20261127/`.
+
+Across these three previously observed datasets the gain is small, with a
+slight precision/support decrease. **Keep recovery optional and default-off.**
+The results test only singleton recovery with conservative failed-target
+suppression; they do not exclude useful broader recovery designs. No independent
+holdout claim, cross-tile-context result or insertion-column result is made.
+
+## Optional historical member-context rescue
+
+`--context-rescue` is default-off (`--no-context-rescue`). It is a separate
+ablation from `--postcommit-recheck`; the frozen context experiments explicitly
+disable postcommit recovery. It requires verified matching and
+`max-tile >= 3 * min-match`. Existing BinDash, anchor, identity, edit and terminal
+settings do not change. No external alignments, sequence labels or truth enter
+construction.
+
+After the ordinary historical-snapshot query, but before making local residuals,
+uncovered short gaps and tile-edge gaps receive occurrence-specific context.
+The flank is `min(2 * min-match, max-tile / 3)`. Long edge gaps expose only one
+flank-length core at each affected edge; internal long gaps are not rescanned.
+Each query window is at most three flanks long. Context comes from consecutive
+work tasks of the same original record, stops at non-ACGT characters, and is
+never shared using the tile-only identical-query cache.
+
+Two target pools are searched with the existing Sketch/anchor/direct-alignment
+pipeline, including dense rescue:
+
+1. Historical representatives: crop a directly verified long parent's CIGAR
+   back to the uncovered core, preserving its columns rather than independently
+   accepting a short-string match.
+2. Historical observed-member contexts: align against actual contiguous member
+   DNA, project through its stored member-to-representative CIGARs, then directly
+   verify the canonical child and require agreement with every composed parent
+   column. Insertion-only projections cannot invent a canonical column.
+
+Only previously uncovered query positions can change. Existing paths and
+historical representative IDs are untouched. After each batch's final mapping,
+store the first actual member window at each distinct oriented path junction;
+the key includes both representative IDs, endpoint coordinates and directions.
+Ordinary contiguous cuts within the same representative are skipped. Each
+stored window contains up to one flank on each side, plus its true path mapping.
+No arbitrary consensus branches are concatenated. Old context DNA/mappings stay
+immutable even if a representative's substitution consensus later changes;
+canonical direct verification still uses the current matching profile.
+
+This version is **historical-only**: the first batch cannot benefit, and it does
+not resolve within-batch context visibility. One witness per junction can miss
+alternative member alleles. Total storage scales with distinct junctions; there
+is no fixed total capacity cap. `context_stored_bases` counts DNA only, not path
+projections, Sketch/postings or dense caches. Assess full RSS before large runs.
+The extra target pool also adds search budget; this is not a constant-work
+substitution for normal querying.
+
+`context_*` metrics report query/capture time, indexed DNA/windows, candidate
+parents, projected/rejected children, extra alignment work and recovered query
+span. Neither recovered span nor exact halo span is a count of newly correct
+position pairs. Exact halo work is recorded separately from `exact_tile_bases`.
+The existing detailed trace and snapshot probe cover the original query stages,
+not the complete new context search; do not use them alone for its attribution.
+
+`context_ablation.py` freezes the binaries, source, data and full profile before
+scoring. It compares released-equivalent baseline, candidate off/on, complete
+reconstruction and thread identity. A one-batch dataset is a required no-effect
+control. `--batch 4` on existing public ALF data is explicitly a mechanism-
+exposure ablation, **not** a result for the default batch-32 profile.
+`context_real_ablation.py` requires the frozen batch-32 protocol and compares the
+same real100 input against the existing PanGraph graph across all 4,950 pairs.
+Neither script generates simulations, reselects inputs or tunes thresholds.
+
+### Frozen context results (2026-11-27)
+
+Candidate SHA-256:
+`e529f2c1d97ced0ccef5006be94d97d1ce3da007f21c9ab0ed6c258c3fa1087d`.
+Only context rescue changes within each pair; consensus remains on and
+postcommit recovery remains off. All 17 block-graph regression tests pass,
+including reverse/indel context projection, unknown/record boundaries,
+insertion-only rejection, same-core/different-flank isolation and halo work
+accounting. ALF arms reconstruct completely and enabled one/four-thread graph
+payloads match. Candidate-off matches the frozen baseline in every case.
+
+| Existing public case | Batch | Recovery | Precision (%) | Recall (%) | F1 (%) | Build, 4 threads (s) | RSS (GiB) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| PAM3 | 32 | off | 99.714250 | 94.108250 | 96.830178 | 1.88 | 0.1787 |
+| PAM3 | 32 | on | 99.714250 | 94.108250 | 96.830178 | 1.97 | 0.2049 |
+| PAM3 | 4 | off | 99.708887 | 93.641127 | 96.579797 | 0.97 | 0.1087 |
+| PAM3 | 4 | on | 99.706781 | 94.632784 | 97.103544 | 1.18 | 0.1250 |
+| PAM9 | 4 | off | 99.247732 | 69.790008 | 81.952114 | 1.32 | 0.1164 |
+| PAM9 | 4 | on | 99.234757 | 71.208600 | 82.917495 | 1.73 | 0.1542 |
+
+PAM3 has ten records, so batch 32 is the declared **no-effect control**: zero
+context queries and identical on/off graph payloads. Capturing an unused bank
+still costs time/memory. The two batch-4 results expose the historical-context
+mechanism and show +0.9917 / +1.4186 percentage points of recall, together with
+small precision losses. They are not evidence for the default batch size and
+must not be compared across batches as if context were the only difference.
+PAM3 block count changes from 8,372 to 6,584; PAM9 from 16,463 to 14,717. Smaller
+graphs alone do not establish correctness. Single-run timings on a shared host
+are descriptive, not significant performance estimates. Both cases are
+previously observed development data, not untouched validation.
+
+The corresponding generated experiment directories are
+`context_pam3_b32_20261127/`, `context_pam3_b4_20261127/`, and
+`context_pam9_b4_20261127/`. Each contains a frozen protocol/binary/source copy,
+all build/evaluation results and equivalence checks. All 93 live source hashes
+were rechecked against each protocol after the ALF runs, and arm-specific
+`context_rescue`/`postcommit_recheck` metrics were verified; analysis sources did
+not change during evaluation.
+
+Exact position-pair set differences (not just net count changes) are available
+in `context_pam3_b4_delta_20261127/pair_delta.json` and
+`context_pam9_b4_delta_20261127/pair_delta.json`:
+
+| Case, batch 4 | Added correct | Added false | Removed correct | Removed false | Added-pair precision (%) |
+|---|---:|---:|---:|---:|---:|
+| PAM3 | 664,167 | 3,341 | 8,772 | 103 | 99.4995 |
+| PAM9 | 982,080 | 13,621 | 61,622 | 557 | 98.6320 |
+
+Both cases have 39 of 45 record pairs with a net increase in correct pairs and
+six unchanged, but this does **not** mean monotonic addition of homology:
+some previously correct position pairs disappear. Context changes which
+residuals become new representatives, and therefore later construction. The
+direct context operation preserves already accepted maps; the final on/off
+graphs need not contain nested correspondence sets.
+
+### Real100 context ablation
+
+`context_real100_20261127/` uses the same 100 real records (478,917,863 bp),
+default batch 32 and four threads. All three arms reconstruct all records
+exactly, and candidate-off matches the frozen baseline graph payload.
+The existing PanGraph graph is reused, not rerun. Comparisons cover all 4,950
+distinct record pairs and are **cross-tool agreement, not precision/recall**.
+
+| Measure | Context off | Context on |
+|---|---:|---:|
+| Candidate correspondence supported by PanGraph (%) | 98.568738 | 98.543248 |
+| PanGraph correspondence covered (%) | 95.026171 | 95.596786 |
+| Correspondence Jaccard (%) | 93.732824 | 94.264643 |
+| Worst-pair PanGraph coverage (%) | 84.773948 | 85.927399 |
+| Blocks | 134,352 | 83,018 |
+| Block N50 (bp) | 459 | 620 |
+| Path visits | 2,492,081 | 2,708,353 |
+| Build time (s) | 21.74 | 26.24 |
+| Peak RSS (GiB) | 1.0914 | 1.3345 |
+| Graph directory including metrics (bytes) | 25,809,887 | 24,217,059 |
+
+PanGraph coverage increases by 0.5706 percentage points; support decreases by
+0.0255 points. Of 4,950 record pairs, 4,454 gain common position pairs, 496 are
+unchanged and none have a net common-pair loss. This is not a ground-truth or
+set-inclusion claim. Blocks decrease 38.21%, but path visits increase 8.68%:
+block count alone is not a complete measure of representation cost. Output
+decreases 6.17%, while this single shared-host run adds 20.70% time and 22.27%
+RSS. Full independent reconstruction costs a separate 6.82/6.86 s. Coordinate
+extraction costs 16.27 s and exhaustive comparison costs 173.10 s; these are
+evaluation overhead, not construction time.
+
+The enabled run stores 104,812 historical windows (53,627,598 DNA bases) and
+performs 74,303 context queries plus 816,512 extra alignment calls. The bank is
+not globally capacity-bounded; the real100 RSS result is not a large-scale
+memory guarantee. The mechanism is implemented and tested, but public ALF
+precision losses, incomplete within-batch visibility and lack of independent
+validation justify keeping `--context-rescue` **optional and default-off**.
+No claim of 98% recall or unchanged accuracy is made.
+
+## Anchored endpoint search: historical standalone ablation
+
+Endpoint search requires local or verified matching. It was default-off when
+the standalone experiments below were run. The current default combines it
+with [evidence preservation](#preserve-evidence-before-endpoint-selection-2026-11-27);
+use `--endpoint-search --no-preserve-evidence` to reproduce the standalone
+feature profile with the current code, or `--no-endpoint-search` to disable both.
+This historical ablation changes endpoint proposals only: BinDash,
+anchor sampling, chain ordering, identity, edit cap, minimum length and terminal
+quality thresholds remain fixed. It runs in both ordinary sparse search and
+the existing dense residual search. Context rescue and postcommit recheck are
+explicitly disabled in the standalone endpoint experiments.
+
+The old search tries maximal balanced extension, then the exact-extended anchor
+core. When the first alignment fails, the optional fallback:
+
+1. Keeps any original core that passes the existing alignment and terminal rules
+   as an incumbent; unsuccessful new proposals do not erase it.
+2. Verifies the core within the maximal resource budget, solely for discovery.
+   A short core is not accepted on its own. The final interval must still pass
+   the unchanged proportional edit limit, absolute cap and minimum length.
+3. Discovers bounded prefix endpoints independently in both flanks, reversing
+   characters (not complementing) on the left. Unit-edit wavefront discovery
+   can cross a temporary identity failure; it does not assume monotonicity.
+4. Keeps one deterministic far-reaching balanced endpoint per edit layer plus
+   zero extension, combines both sides, and retains at most `candidates`
+   geometrically distinct proposals per failed chain. This is a heuristic,
+   **not** an exhaustive frontier or an optimal local-alignment guarantee.
+5. Runs the existing direct aligner and terminal guard on each competitive
+   proposal. The resulting CIGAR must preserve the original chain's first and
+   last exact k-mer position pairs, even after terminal realignment. It does not
+   claim to verify every internal seed: `Chain` stores only its endpoints.
+6. Replaces an incumbent only with greater query coverage, no smaller minimum
+   query/reference span, and no lower exact-column-minus-edit score. Bounds that
+   cannot beat the incumbent even without clipping are skipped before alignment.
+
+Whole-record matching does not use this fallback. A maximal alignment that
+passes global acceptance but later fails the terminal guard does not trigger it
+in this version. Changed endpoint choices may change later representatives and
+position-pair sets; an improved interval score is not a monotonic-homology claim.
+
+Discovery is bounded by the current `max_edits` and full query/target length
+proportional budget; it never raises the final acceptance budget. With edit
+budget D and candidate cap C, each chain can create O(D²) endpoint combinations,
+with O(C) retained-list work per combination. Up to C new verifications per
+failed chain means up to O(C²) candidate verifications per search overall,
+plus core discovery and terminal realignment. Wavefront matching work and direct
+alignment costs are additional; this is not a constant-work optimization.
+`endpoint_*` counters expose searches, core calls, wavefront states/base
+comparisons, admissible proposals, budget truncations, verifications, anchor
+rejections and recovered chain candidates. These are not newly correct
+position-pair counts. `alignment_calls` includes discovery-core alignments;
+prefix discovery has no traceback and is accounted separately.
+
+`endpoint_ablation.py` fixes batch 32 on the existing public PAM3/PAM9 datasets,
+requires baseline/off equivalence, full reconstruction and enabled 1/4-thread
+identity, and executes copied frozen scoring source. `endpoint_real_ablation.py`
+uses the same real100 records, batch 32, four threads, and all 4,950 PanGraph
+record-pair comparisons. Inputs, source, binaries and parameters are frozen
+before scoring; neither harness generates a new biological dataset or scans
+thresholds. These are observed development datasets, not untouched validation.
+
+### Frozen endpoint results (2026-11-27)
+
+Candidate SHA-256:
+`425f0896b5e7c2f5a4a46f30d4e3dc722266ec6d8439879df061adaa44c6820f`.
+The frozen baseline is the previous context-capable binary with both optional
+features off, SHA-256
+`e529f2c1d97ced0ccef5006be94d97d1ce3da007f21c9ab0ed6c258c3fa1087d`.
+All 18 block-graph tests passed after rebuilding that frozen implementation.
+Eight endpoint-specific mechanical groups cover prefix reachability/budgets,
+nonmonotonic identity, shifted-anchor rejection, independent left/right ends,
+asymmetric I/D, short cores, incumbent preservation and reverse search geometry.
+Its integration checks covered default-off equivalence, enabled thread/trace identity,
+and reconstruction with the other optional mechanisms combined. No combined
+biological quality gain is claimed from that integration check.
+
+| Existing public case, batch 32 | Endpoint search | Precision (%) | Recall (%) | F1 (%) | Build, 4 threads (s) | RSS (GiB) |
+|---|---|---:|---:|---:|---:|---:|
+| PAM3 | off | 99.714250 | 94.108250 | 96.830178 | 1.93 | 0.1802 |
+| PAM3 | on | 99.665867 | 94.621849 | 97.078383 | 2.67 | 0.1798 |
+| PAM9 | off | 99.252052 | 70.448760 | 82.406017 | 2.39 | 0.2246 |
+| PAM9 | on | 99.091586 | 72.432558 | 83.690341 | 3.73 | 0.2218 |
+
+These are all default-batch-32 results, unlike the earlier batch-4 context
+mechanism exposure. Both candidate-off payloads match their frozen baselines;
+all ALF arms reconstruct every input record and enabled 1/4-thread payloads
+match. Scoring runs from the frozen source tree, including its imports and
+independent reconstruction script, with before/after hash checks. PAM3 has
+97 construction/test/analysis source files frozen and 66 live analysis helper
+files checked; PAM9 uses the same source version. The generated directories
+are `endpoint_pam3_b32_20261127/` and `endpoint_pam9_b32_20261127/`.
+
+Recall increases by 0.5136 and 1.9838 percentage points, but precision decreases
+by 0.0484 and 0.1605 points. Net true-pair changes are +339,442 / +1,287,194;
+net false-pair changes are +31,418 / +86,381. These net differences are not
+added/removed-set counts. Blocks change from 7,028 to 6,533 and 12,948 to
+11,726, respectively; construction costs increase 38.34% and 56.07% in these
+single shared-host timings. PAM3/PAM9 perform 6,298/20,974 endpoint searches,
+28,156/46,635 new candidate verifications and approximately 53.5/139.2 million
+wavefront states. These costs and precision losses are material, not zero-cost
+recovery. This does not establish 98% recall or unchanged accuracy.
+
+Exact position-pair differences, computed after construction and reproducing
+all 45 per-record-pair quality counts, show why net recall alone is insufficient:
+
+| Case | Added correct | Added false | Removed correct | Removed false | Added-pair precision (%) |
+|---|---:|---:|---:|---:|---:|
+| PAM3 | 563,721 | 35,883 | 224,279 | 4,465 | 94.015550 |
+| PAM9 | 2,113,554 | 105,173 | 826,360 | 18,792 | 95.259759 |
+
+Artifacts are `endpoint_pam3_delta_20261127/pair_delta.json` and
+`endpoint_pam9_delta_20261127/pair_delta.json`. These are final graph set changes,
+including downstream representative/consensus effects, not an attribution of
+every new error to the direct endpoint search itself. The new correspondence
+precision is substantially below the pooled precision, and some old correct
+correspondence is replaced. The decision at this stage was to keep standalone
+endpoint search experimental and default-off; the later default promotion
+includes the evidence-flow repair rather than this standalone profile.
+
+An algorithmic limitation, not yet an error attribution: proposal ranking favors
+coverage while acceptance and score improvement apply to the whole alignment.
+A long high-quality core or the other flank can compensate for a weak flank;
+the terminal window checks only its end and anchor preservation only fixes two
+k-mers. For example, the substitution-only geometry `200=2000=120X80=` has
+95% global identity, 120 edits and a good last 64-column window, even though
+the right flank alone has 40% identity. This illustrates the acceptance rules,
+not an observed biological error. Choosing each flank's best `+1/-1` score
+would prevent negative-score cross-flank compensation but still would not imply
+95% local identity. The share of observed errors caused by this mechanism,
+internal realignment, changed competition or downstream propagation remains
+unmeasured; no outcome-driven threshold change is made in this experiment.
+
+### Real100 endpoint ablation
+
+`endpoint_real100_20261127/` reuses the same 100 real records and existing
+PanGraph graph, with batch 32, four threads, context/postcommit off and all
+4,950 distinct record pairs. All three native arms reconstruct all 100 records
+exactly; candidate-off matches the old graph payload. This measures cross-tool
+agreement, **not biological precision/recall**.
+
+| Measure | Endpoint off | Endpoint on |
+|---|---:|---:|
+| Candidate correspondence supported by PanGraph (%) | 98.568738 | 98.473403 |
+| PanGraph correspondence covered (%) | 95.026171 | 95.216300 |
+| Correspondence Jaccard (%) | 93.732824 | 93.831254 |
+| Worst-pair PanGraph coverage (%) | 84.773948 | 81.421219 |
+| Median-pair Jaccard (%) | 94.197921 | 94.197326 |
+| Blocks | 134,352 | 131,703 |
+| Block N50 (bp) | 459 | 480 |
+| Path visits | 2,492,081 | 2,501,241 |
+| Build time (s) | 21.53 | 26.79 |
+| Peak RSS (GiB) | 1.1120 | 1.1015 |
+| Graph directory including metrics (bytes) | 25,810,124 | 25,803,257 |
+
+Pooled PanGraph coverage increases 0.1901 percentage points but support falls
+0.0953 points. Common-pair counts increase in 3,752 record pairs and decrease
+in 1,198; the worst-pair coverage falls by 3.3527 points. Pooled improvement
+therefore does not establish consistent improvement. Output size is essentially
+unchanged, while single-run construction takes 24.43% longer; the small RSS
+difference is not evidence of a memory optimization.
+
+The enabled run performs 95,765 endpoint searches, 220,720 candidate
+verifications, 2,252 final-anchor rejections and approximately 555.7 million
+wavefront states. Total alignment calls rise from 740,749 to 1,223,637,
+including core discovery and terminal refinements. Independent reconstruction
+costs a separate 6.82/6.89 s; coordinate extraction takes 16.27 s and exhaustive
+comparison 173.64 s. Inputs, frozen sources and binaries pass their final hash
+checks. No PanGraph run was repeated or new biological test data generated.
+
+Together with the ALF added/removed results, these standalone results were
+insufficient to replace the default workflow at this stage. The feature was
+kept isolated and default-off while target-local dense posting isolation was
+tested next, without increasing the endpoint budget. The subsequent
+evidence-preservation section records the repair selected for the current
+default; neither experiment retunes thresholds or establishes 98% recall.
+
+### Additional general mechanisms identified by source audit
+
+The endpoint mechanism above is implemented. The remaining
+mechanisms below are unimplemented hypotheses, not claimed accuracy improvements:
+
+| Mechanism | Current limitation | Controlled comparison |
+|---|---|---|
+| Target-local dense fallback | `rescueGaps()` puts all shortlisted targets into one capped transient posting list; early repetitive targets can hide later targets | Keep BinDash/global caps fixed, isolate only affected target-local fallback and bound repeat pairing |
+| Coverage-diverse chain budget | Multiple overlapping long chains can consume the pre-alignment budget; post-alignment interval selection cannot recover an untested chain | Keep total alignment attempts fixed, distribute them across query-coverage components |
+| Bounded seed gaps | Hash sampling has no maximum local seed-free interval | Compare only as an independent positional-seed ablation with measured seed density/memory, not as a BinDash replacement |
+
+Anchored extension and primary/secondary chain organization have precedent in
+the [Minimap2 paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC6137996/);
+[WFA2](https://github.com/Marco-Sola-Lab/WFA2-lib) exposes ends-free/extension
+alignment forms. They provide implementation references, not evidence of gains
+for this builder. Current hash sampling is already context-free, so a syncmer
+experiment must not claim to fix a minimizer-specific flanking-context problem
+that this sampler does not have. Shared insertion columns and affine-gap
+acceptance remain separate larger changes; swapping an aligner while retaining
+the old unit-edit rejection rule does not remove that rule's limitations.
 
 ## Frozen generalization ablation (2026-11-27)
 
@@ -1140,3 +1706,275 @@ retained separately; both release SHA256 values checked) and
 CLI semantics are checked against the installed `--help` and the
 [PanGraph reference](https://docs.pangraph.org/reference) /
 [PGGB source](https://github.com/pangenome/pggb/blob/v0.7.4/pggb).
+
+### Dense posting capacity isolation (2026-11-27)
+
+`--rescue-postings shared|target|expanded` changes only the transient dense
+gap index. `shared` (unchanged default) caps each seed at P total positions;
+`target` caps each (seed,target) at P positions; `expanded` caps each seed at
+P*T positions, where T is the deduplicated, visible, allowed shortlist size.
+P is `--max-postings`; P=0 remains unlimited in every mode. All modes retain
+one combined search with the same chain ranking, candidate budget, alignment
+and terminal acceptance. Neither the Sketch shortlist nor the global sparse
+index is enlarged. `expanded` is a capacity-envelope control, **not equal work**.
+
+`dense_postings_*` records offered, retained and counterfactual retained
+positions on the same query; `dense_anchors_*` is the potential query-position
+times target-position product. Actual dense visits, hits, groups, alignment
+calls and input bases are reported separately. An exact-match shortcut can
+avoid visiting a constructed index. `dense_targets_competed/hidden` counts
+target-gap encounters, not unique representatives. Capacity trace rows use
+`support` for postings and `rank` for potential anchors (the `keys` row instead
+counts retained distinct keys); these are not accepted homology assertions.
+
+`posting_ablation.py` freezes sources, binaries, inputs and flags, then checks
+old-binary/shared payload equivalence, target 1/4-thread equivalence, complete
+reconstruction, full coordinate-pair quality and four-way correct/false
+additions/removals. The decision criterion is each truth dataset's **final
+Precision >=99%, then net Recall**, not the precision of added pairs alone.
+`posting_real_ablation.py` reuses these binaries on the same 100 real records
+and all 4,950 pairs against existing PanGraph. This is agreement, not truth.
+
+`posting_snapshot_audit.py` samples fixed midpoint ranks from the entire
+shared-final missed truth set and the shared-correct pairs absent from a
+specified final contrast. Its natural shared/target/expanded replays start
+with the same sparse matches and immutable representative snapshot. A separate
+`endpoints_on` replay runs full endpoint-enabled search on that same snapshot.
+None of these shadow results enters the graph; normal replay and exported
+payloads must match the baseline. Forced-target/direct-interval interventions
+remain diagnostic only. Sample counts are positions, not independent events
+or exhaustive causal attribution: absence of one direct route does not rule
+out indirect routes, and selected/split proposals are still precommit evidence.
+
+Frozen candidate SHA256:
+`d32d251081dccadeb4e12151bb2ec6df1d0740168046a619d2a9ee714480967f`.
+The old baseline is
+`425f0896b5e7c2f5a4a46f30d4e3dc722266ec6d8439879df061adaa44c6820f`.
+All 19 block-graph CTests pass, including mechanical capacity fixtures and
+default/explicit/1-versus-4-thread integration checks. No new biological
+simulation or parameter sweep was used. Existing public ALF datasets are
+development diagnostics, not held-out final validation.
+
+| Existing ALF dataset | Final P (all three modes) | Final R | F1 | Shared / target / expanded seconds |
+|---|---:|---:|---:|---:|
+| PAM3 | 99.714250% | 94.108250% | 96.830178% | 1.90 / 1.89 / 1.89 |
+| PAM9 | 99.252052% | 70.448760% | 82.406017% | 2.39 / 2.39 / 2.39 |
+
+Both final truth Precisions exceed 99%, but **there is no Recall gain**.
+Offered/retained dense postings are respectively 94,555/94,555 and
+175,425/175,425: no capacity truncation occurred. The four final coordinate-set
+changes (added correct, added false, removed correct, removed false) are all
+zero for target and expanded against shared, on both datasets. Dense alignment
+calls are unchanged at 4,982 and 13,795. Old-binary/shared payloads match;
+target 1/4-thread payloads match; every input reconstructs exactly.
+Artifacts: `posting_pam3_b32_20261127/` and `posting_pam9_b32_20261127/`, including
+`pair_delta.json`, per-arm quality and work, frozen source and SHA manifests.
+
+The real100 run likewise retains all 1,552,166 offered dense postings in every
+mode. Potential anchors are 1,588,424; actual dense hits 1,557,408; dense
+alignment calls 89,879; total alignment calls 740,749, identical across modes.
+All three graph payloads equal the old baseline and all 100 records reconstruct
+exactly. Shared/target/expanded construction takes 21.74/21.50/21.81 s and
+1.118/1.119/1.120 GiB, versus old baseline 21.45 s, 1.109 GiB. These are single
+runs, not evidence of a speed difference. Artifact: `posting_real100_20261127/`.
+The completed independent all-4,950-pair analysis also agrees exactly across
+the three modes: PanGraph support 98.568738%, PanGraph coverage 95.026171%,
+Jaccard 93.732824%; 134,352 blocks and block N50 459 bp. These are cross-tool
+agreement values, never absolute Precision/Recall. Construction timing excludes
+the separate offline comparison (239.24 s for all three candidates together).
+
+Thus capacity starvation is **not a recall bottleneck in these tested inputs
+at the frozen P=64 and shortlist settings**. Keep the mode optional and shared
+as default; do not lower P or enlarge the shortlist merely to manufacture a
+positive ablation. This says nothing about untested highly repetitive inputs.
+
+The two frozen snapshot audits each sample 128 missed truth positions and
+128 previously correct positions lost by the prior endpoint-enabled final
+graph. Three natural capacity modes agree exactly and restore no truncated
+target. On the missed strata, endpoint-enabled shadow search changes selected
+direct routes from 41 to 51 (PAM3) and 14 to 18 (PAM9), without losing a sampled
+old direct route. These are diagnostic sample counts, not final recall gains.
+
+On the final-loss strata, 73/66 samples have a direct route in shared shadow
+search. Endpoint-enabled shadow retains 69/62, loses 4/4, and separately gains
+5/8 previously absent direct routes. Trace inspection of the eight lost direct
+routes shows six where expanded sparse proposals suppress a dense gap covering
+the position, one where a 129 bp gap becomes 126 bp (below the unchanged 128 bp
+minimum), and one where a correct dense alignment is rejected by overlap
+selection. The 131 retained direct routes are nevertheless absent from the
+prior endpoint final graph: discovery alone is not final retention. This
+requires further projection/selection/commit tracing, not an assumption that
+all losses arise from candidate discovery or a proven implementation bug.
+
+The gap example (`p183`, PAM3) retains an exact `129=` mapping at query
+`[1495,1624)` without endpoints. A separate endpoint proposal advances coverage
+to 1498; the remaining 126 bp is never searched. Do not tune `min_match` to this
+case. A general follow-up is to preserve pre-extension verified candidates and
+their gap-search opportunities, then let old and extended evidence compete
+after collection. Preserve old CIGARs themselves: a longer realignment can
+change internal columns. Such a change is **not implemented in this ablation**;
+it must still pass whole-graph precision and net-recall evaluation, and must
+not permanently lock old mappings.
+
+Artifacts: `posting_snapshot_pam3_20261127/`,
+`posting_snapshot_pam9_20261127/`, and
+`posting_snapshot_loss_evidence_20261127.json`. All trace and shadow graphs have
+the unchanged shared payload, with input/binary/source checks. Eight sampled
+direct-route losses must not be extrapolated to the entire final loss set.
+
+### Preserve evidence before endpoint selection (2026-11-27)
+
+`--endpoint-search --preserve-evidence` adds an evidence-flow repair. This
+combination is now the default; both switches were opt-in in the frozen
+experiments below. `--preserve-evidence` requires endpoint search and
+local/verified batch matching; it is not another sensitivity knob.
+`--no-preserve-evidence` selects endpoint-only behavior, while
+`--no-endpoint-search` disables both unless preservation was explicitly
+requested (that contradictory combination is rejected).
+The frozen **pre-promotion** experimental binary SHA256 is
+`8b92013d2983be5cc4d470cb8d19eb17886319b49067385f5eec51d70055e797`.
+
+The original terminal-guarded candidate is copied, including its CIGAR and
+stored-reference edits, before endpoint search can replace it. Sparse coverage
+from those original candidates defines the dense-gap schedule. Dense search
+collects its original and extended alternatives without early overlap pruning.
+Exact duplicate payloads are removed; different CIGARs at the same coordinates
+remain distinct. Historical matches are jointly selected after collection;
+within-batch proposals remain alternatives until canonical projection, direct
+validation and the existing final interval selector. A stronger new candidate
+can still replace an old one: this is not permanent locking of old mappings.
+No new graph representation, global matching pass, acceptance threshold, seed
+density, Sketch parameter, or dataset-dependent trigger is introduced.
+
+The guarantee concerns sparse-to-dense search opportunities on a given query
+snapshot. It does not promise monotone final coordinate sets, undo later
+consensus changes, or preserve every outer context-halo task. Context rescue
+and postcommit recheck remain disabled in this isolated biological ablation.
+Mechanical integration tests additionally exercise their combined execution.
+
+`evidence_original_candidates` counts copied pre-extension candidates;
+`evidence_gap_queries/bases` records the stable-gap schedule;
+`evidence_joint_candidates/duplicate_candidates` describes collection and exact
+deduplication, not accepted homology. All 20 block-graph CTests pass, including
+old/new CIGAR reconstruction, both orientations, matching-consensus versus
+stored-reference encoding, the 129-to-126 bp scheduling discontinuity, late
+weighted selection, explicit opt-out and 1/4-thread equivalence.
+
+`evidence_ablation.py` freezes six arms: old default, new opt-out, old endpoint,
+new endpoint opt-out, preserved evidence, and preserved evidence with one
+thread. Both opt-out payloads exactly equal their old-binary counterparts.
+Preserved 1/4-thread payloads match, and every arm independently reconstructs
+every input record. Inputs, source, executable and evaluation scripts are
+hashed; truth is used only by the offline evaluator. Existing ALF inputs remain
+development diagnostics, not new independent final validation.
+
+| Dataset / workflow | Final P | Final R | F1 | Build seconds (4 threads) | Peak GiB |
+|---|---:|---:|---:|---:|---:|
+| PAM3 / old default | 99.714250% | 94.108250% | 96.830178% | 1.92 | 0.184 |
+| PAM3 / old endpoint | 99.665867% | 94.621849% | 97.078383% | 2.67 | 0.182 |
+| PAM3 / preserved | 99.674587% | 94.803075% | 97.177817% | 2.76 | 0.185 |
+| PAM9 / old default | 99.252052% | 70.448760% | 82.406017% | 2.49 | 0.228 |
+| PAM9 / old endpoint | 99.091586% | 72.432558% | 83.690341% | 3.80 | 0.225 |
+| PAM9 / preserved | 99.107236% | 72.806094% | 83.944750% | 3.93 | 0.230 |
+
+Compared with old endpoint search, preservation improves Recall by 0.181226
+and 0.373536 percentage points and slightly improves final Precision in both
+datasets. Compared with the old default, Recall gains are 0.694825 and
+2.357335 points. Both final Precisions exceed 99%, but PAM9 Recall remains far
+below the desired 98%; this repair is useful, not a solution to the entire
+recall gap. Single timings are not significance estimates.
+
+Exact final original-coordinate set changes (deduplicated position pairs):
+
+| Dataset / reference | Added correct | Added false | Removed correct | Removed false | Net correct |
+|---|---:|---:|---:|---:|---:|
+| PAM3 / old default | 609,901 | 29,937 | 150,685 | 3,617 | +459,216 |
+| PAM3 / old endpoint | 208,391 | 7,308 | 88,617 | 12,406 | +119,774 |
+| PAM9 / old default | 2,065,655 | 90,876 | 536,091 | 9,801 | +1,529,564 |
+| PAM9 / old endpoint | 554,915 | 24,300 | 312,545 | 29,606 | +242,370 |
+
+The baseline sparse-to-dense opportunities are actually restored: offered
+dense postings return from old endpoint's 89,561/155,864 to the old default's
+94,555/175,425 on PAM3/PAM9. Dense hits likewise return to 93,676/175,039.
+Extra endpoint and direct-validation work remains: total alignment calls are
+164,649/238,683 versus old endpoint's 156,384/220,018. This is not a new capacity
+benefit. Artifacts: `evidence_pam3_b32_20261127/` and
+`evidence_pam9_b32_20261127/`, including `pair_delta.json` and `complete.json`.
+
+`evidence_stage_audit.py` follows exactly the previous 69+62 fixed sampled
+positions through actual endpoint-enabled construction. Each source proposal
+and target-map piece has a lineage ID. `commit_source` addresses the local
+library; projected/validated/committed rows address canonical representatives.
+Trace `query` owns the event; the explicit `coordinate_query` column identifies
+the sequence to which its qb/qe and CIGAR refer (notably for `commit_target`).
+The original pair is relocated by original-sequence coordinates, not a stale
+representative ID. Traced payloads must equal the separately evaluated graph.
+
+| Fixed sampled-pair outcome | PAM3 old / preserved | PAM9 old / preserved | Total old / preserved |
+|---|---:|---:|---:|
+| Present in final graph | 0 / 29 | 0 / 20 | 0 / 49 |
+| Correct validation then overlap rejection | 50 / 28 | 41 / 28 | 91 / 56 |
+| Direct revalidation loses the pair | 18 / 11 | 21 / 14 | 39 / 25 |
+| Target base has no canonical column | 1 / 1 | 0 / 0 | 1 / 1 |
+| Unexplained submission/output loss | 0 / 0 | 0 / 0 | 0 / 0 |
+
+The old 39 revalidation cases comprise 37 failed direct alignments, one changed
+or trimmed correct column, and one short-projection column-agreement rejection.
+No pair in this cohort remains unclassified. Each direct route receives its
+first failure; a pair with several routes is assigned the furthest surviving
+route. Route counts must not be added as independent position pairs. These
+131 sampled positions do not estimate whole-genome loss fractions, and this
+audit does not exhaust all possible indirect paths. Keeping more proposals
+recovers 49 final pairs in this fixed cohort, but substantial selection and
+direct-acceptance limitations remain. No identity or edit-cap tuning was done.
+Artifacts: `evidence_stage_{old,preserved}_{pam3,pam9}_20261127/`.
+
+Read-only inspection of these actual trace graphs also checks the eight fixed
+direct-search losses from the earlier snapshot audit. All eight original
+dense-gap windows and correct precommit routes are restored (including the
+exact old `129=` CIGAR); seven original pairs occur in the new final graph.
+PAM9 `p130` still loses its final pair after direct validation, at the final
+overlap selector (candidate 2, target piece 1, canonical column R333:23). Thus the
+seven premature-rescue-cancellation cases are mechanically addressed, without
+claiming that all restored evidence survives later decisions.
+
+For the fixed 131-pair cohort, every failed direct-alignment route has a
+proportional 5% budget at most 128: all 17/20 old PAM3/PAM9 failed-alignment
+pairs, and all 10/13 remaining preserved pairs. The absolute 128 edit cap is
+therefore nonbinding on these specific attempts. They fail the current
+proportional-budget alignment of the projected intervals; this does not prove
+those intervals are optimal, that lowering identity is safe, or that the cap
+never limits other missed truth. The two other revalidation outcomes concern
+changed columns/short-projection agreement. Artifact with input hashes and
+per-route lengths/budgets: `evidence_opportunity_audit_20261127.json`.
+
+The same frozen binaries were then evaluated on the unchanged 100 real records
+(478,917,863 bp), with all 4,950 pairs against the existing PanGraph graph.
+This is cross-tool **agreement**, not truth Precision/Recall; PanGraph was not
+rebuilt. Every arm independently reconstructs all 100 records; both opt-out
+payload checks also pass. Artifact: `evidence_real100_20261127/completion.json`.
+
+| Workflow | PanGraph support | PanGraph coverage | Jaccard | Build seconds / GiB | Blocks / N50 bp |
+|---|---:|---:|---:|---:|---:|
+| Old default | 98.568738% | 95.026171% | 93.732824% | 22.15 / 1.116 | 134,352 / 459 |
+| Old endpoint | 98.473403% | 95.216300% | 93.831254% | 27.13 / 1.115 | 131,703 / 480 |
+| Preserved | 98.443451% | 95.436774% | 94.018034% | 27.52 / 1.131 | 134,098 / 477 |
+
+Relative to old endpoint search, coverage increases 0.220474 percentage points
+and Jaccard increases 0.186781 points, while support decreases 0.029951 points.
+Coverage improves for 4,667 pairs but decreases for 283; the largest decline is
+0.604194 points. Against old default, 4,888 pairs improve and 62 decline; the
+largest decline is 5.940005 points. These comparisons do not identify which
+tool is biologically correct, and aggregate gains must not hide these losses.
+The preserved graph has 2,665,309 path visits versus old endpoint's 2,501,241;
+preserving evidence does not guarantee lower fragmentation.
+
+Construction includes export. Independent reconstruction takes about 7.1 s per
+arm; coordinate extraction takes about 16-17 s per unique graph, and the
+three-way all-pair comparison takes 248.6 s separately. These are single runs
+on a shared machine, not a scalability or statistical speedup claim. The
+selected endpoint-plus-preservation profile is now enabled by default, with
+the opt-outs above retained. The measured benefit is positive but modest,
+final truth Recall is still insufficient, and final-pair preservation is not
+uniform. This default choice does not establish independent generalization or
+fulfil the 98% Recall target; context rescue and postcommit recheck stay off.

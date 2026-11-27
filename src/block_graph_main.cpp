@@ -32,6 +32,16 @@ int main(int argc, char **argv) {
     app.add_flag("--representative-consensus,!--no-representative-consensus", o.representative_consensus,
                  "Match against substitution consensus of accepted members (default on; verified mode); keep stored coordinates")
         ->capture_default_str();
+    app.add_flag("--postcommit-recheck,!--no-postcommit-recheck", o.postcommit_recheck,
+                 "Optional single-pass recovery of proposal-covered private singleton roots after local commit (verified mode)");
+    app.add_flag("--context-rescue,!--no-context-rescue", o.context_rescue,
+                 "Optional tile-boundary rescue against historical real-member contexts (default off)");
+    app.add_flag("--endpoint-search,!--no-endpoint-search", o.endpoint_search,
+                 "Anchored endpoint search after maximal extension fails (default on; disabling also disables implicit evidence preservation)")
+        ->capture_default_str();
+    auto evidence = app.add_flag("--preserve-evidence,!--no-preserve-evidence", o.preserve_evidence,
+                 "Keep original endpoint candidates and rescue opportunities until joint selection (default on; requires endpoint-search)")
+        ->capture_default_str();
     app.add_option("--min-anchors", o.min_anchors, "Minimum collinear seed support");
     app.add_option("--max-postings", o.max_postings, "Position postings per seed; 0 = exhaustive");
     app.add_option("--candidates", o.candidates,
@@ -61,6 +71,9 @@ int main(int argc, char **argv) {
     app.add_option("--rescue-anchor-scale", o.rescue_anchor_scale,
                    "Dense anchors on uncovered gaps within Sketch candidates; 0 disables")
         ->capture_default_str();
+    app.add_option("--rescue-postings", o.rescue_postings,
+                   "Dense posting capacity: shared (legacy), target (per target), expanded (shared cap times targets)")
+        ->check(CLI::IsMember({"shared", "target", "expanded"}))->capture_default_str();
     app.add_option("--terminal-window", o.terminal_window,
                    "Check/clip low-quality alignment flanks using this column window; 0 disables")
         ->capture_default_str();
@@ -85,6 +98,9 @@ int main(int argc, char **argv) {
     app.add_flag("--sketch-empty-fallback", o.sketch_empty_fallback,
                  "Explicitly fall back to anchors when the sketch shortlist is empty");
     CLI11_PARSE(app, argc, argv);
+    // Preserve the one-switch opt-out of endpoint search. An explicitly
+    // requested incompatible evidence mode still fails normal validation.
+    if (!o.endpoint_search && evidence->count() == 0) o.preserve_evidence = false;
     o.verify = !no_verify;
     o.within_batch = !no_within;
     o.query_reuse = !no_query_reuse;

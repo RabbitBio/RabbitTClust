@@ -488,7 +488,7 @@ struct Index {
         pending[shardFor(request.key)].push_back(request);
     }
     void prepare(Pending &pending, const std::vector<Rep> &reps, size_t begin,
-                 const Options &o) {
+                 const Options &o, const std::vector<uint8_t> *excluded = nullptr) {
         // Contiguous chunks preserve representative/seed order independent of
         // worker scheduling. Parallel scanning does not mutate any hash table.
         size_t chunks = std::min(reps.size() - begin, size_t(o.threads) * 4);
@@ -500,7 +500,7 @@ struct Index {
                 size_t lo = begin + (reps.size() - begin) * c / chunks;
                 size_t hi = begin + (reps.size() - begin) * (c + 1) / chunks;
                 for (size_t id = lo; id < hi; ++id)
-                    if (reps[id].seq.size() >= o.min_match)
+                    if (reps[id].seq.size() >= o.min_match && (!excluded || !(*excluded)[id]))
                         scanSeeds(reps[id].matching(), o.k, o.anchor_scale, [&](Seed s) {
                             generated[c].push_back(
                                 {s.key, uint32_t(id), (s.pos << 1) | uint32_t(s.reverse), 0});
@@ -557,6 +557,17 @@ struct Work {
     uint64_t batch_projections = 0, batch_project_accepted = 0, batch_project_rejected = 0,
              batch_nonroot_skipped = 0;
     uint64_t rescue_queries = 0, rescue_targets = 0, rescue_bases = 0;
+    uint64_t dense_postings_offered = 0, dense_postings_kept = 0,
+             dense_postings_shared = 0, dense_postings_target = 0, dense_postings_expanded = 0,
+             dense_anchors_offered = 0, dense_anchors_kept = 0,
+             dense_targets_competed = 0, dense_targets_hidden = 0,
+             dense_alignments = 0, dense_aligned_bases = 0,
+             dense_visits = 0, dense_hits = 0, dense_groups = 0, dense_pruned_groups = 0;
+    uint64_t endpoint_searches = 0, endpoint_core_calls = 0, endpoint_wavefront_states = 0,
+             endpoint_wavefront_bases = 0, endpoint_proposals = 0, endpoint_truncated = 0,
+             endpoint_verified = 0, endpoint_anchor_rejected = 0, endpoint_recovered = 0;
+    uint64_t evidence_original_candidates = 0, evidence_gap_queries = 0, evidence_gap_bases = 0,
+             evidence_joint_candidates = 0, evidence_duplicate_candidates = 0;
     uint64_t terminal_checked = 0, terminal_trimmed = 0, terminal_rejected = 0,
              terminal_removed_bases = 0, terminal_project_checked = 0, terminal_project_trimmed = 0,
              terminal_rescue_checked = 0, terminal_rescue_trimmed = 0;
@@ -585,6 +596,29 @@ struct Work {
         batch_nonroot_skipped += b.batch_nonroot_skipped;
         rescue_queries += b.rescue_queries; rescue_targets += b.rescue_targets;
         rescue_bases += b.rescue_bases;
+        dense_postings_offered += b.dense_postings_offered;
+        dense_postings_kept += b.dense_postings_kept;
+        dense_postings_shared += b.dense_postings_shared;
+        dense_postings_target += b.dense_postings_target;
+        dense_postings_expanded += b.dense_postings_expanded;
+        dense_anchors_offered += b.dense_anchors_offered;
+        dense_anchors_kept += b.dense_anchors_kept;
+        dense_targets_competed += b.dense_targets_competed;
+        dense_targets_hidden += b.dense_targets_hidden;
+        dense_alignments += b.dense_alignments;
+        dense_aligned_bases += b.dense_aligned_bases;
+        dense_visits += b.dense_visits; dense_hits += b.dense_hits;
+        dense_groups += b.dense_groups; dense_pruned_groups += b.dense_pruned_groups;
+        endpoint_searches += b.endpoint_searches; endpoint_core_calls += b.endpoint_core_calls;
+        endpoint_wavefront_states += b.endpoint_wavefront_states;
+        endpoint_wavefront_bases += b.endpoint_wavefront_bases;
+        endpoint_proposals += b.endpoint_proposals; endpoint_truncated += b.endpoint_truncated;
+        endpoint_verified += b.endpoint_verified; endpoint_anchor_rejected += b.endpoint_anchor_rejected;
+        endpoint_recovered += b.endpoint_recovered;
+        evidence_original_candidates += b.evidence_original_candidates;
+        evidence_gap_queries += b.evidence_gap_queries; evidence_gap_bases += b.evidence_gap_bases;
+        evidence_joint_candidates += b.evidence_joint_candidates;
+        evidence_duplicate_candidates += b.evidence_duplicate_candidates;
         terminal_checked += b.terminal_checked; terminal_trimmed += b.terminal_trimmed;
         terminal_rejected += b.terminal_rejected; terminal_removed_bases += b.terminal_removed_bases;
         terminal_project_checked += b.terminal_project_checked;
@@ -613,7 +647,7 @@ struct SketchIndex {
     std::vector<std::vector<uint64_t>> currentFeatures; // Only used by optional mutable matching profiles.
     uint64_t count = 0, omitted = 0, keys = 0, records = 0;
     void add(const std::vector<Rep> &reps, size_t begin, const Options &o,
-             const detail::CandidateSketcher &sketcher) {
+             const detail::CandidateSketcher &sketcher, const std::vector<uint8_t> *excluded = nullptr) {
         if (o.sketch == "none") return;
         featureCounts.resize(reps.size());
         std::vector<std::vector<uint64_t>> features(reps.size() - begin);
@@ -621,7 +655,7 @@ struct SketchIndex {
 #pragma omp parallel for schedule(dynamic, 32)
         for (size_t i = begin; i < reps.size(); ++i)
             try {
-                if (reps[i].seq.size() >= o.min_match)
+                if (reps[i].seq.size() >= o.min_match && (!excluded || !(*excluded)[i]))
                     features[i - begin] = sketcher.features(reps[i].matching());
                 featureCounts[i] = features[i - begin].size();
             } catch (const std::exception &e) { errors[omp_get_thread_num()] = e.what(); }
@@ -740,7 +774,7 @@ struct SearchTrace {
     uint32_t offset = 0;
     void event(const char *stage, uint32_t qb, uint32_t qe, uint32_t block,
                uint32_t rb, uint32_t re, bool reverse, const std::string &cigar = ".",
-               uint32_t support = 0, uint32_t rank = 0) {
+               uint64_t support = 0, uint64_t rank = 0) {
         if (!enabled) return;
         rows += prefix;
         rows += stage;
@@ -818,6 +852,7 @@ std::vector<Match> selectMatches(std::vector<Match> matches, SearchTrace *trace,
     }
     return selected;
 }
+#include "block_graph_evidence.inc"
 Alignment measuredAlign(const std::string &r, const std::string &q, const Options &o, Work &w) {
     uint32_t proportional = uint32_t(std::floor((1 - o.identity) * std::max(r.size(), q.size()) + 1e-9));
     uint32_t budget = std::min(o.max_edits, proportional);
@@ -863,6 +898,8 @@ bool guardTerminal(const std::string &q, const std::string &r, uint32_t &qb, uin
     qb=nqb;qe=nqe;rb=nrb;re=nre;a=std::move(refined);
     return true;
 }
+#include "block_graph_endpoints.inc"
+
 // Match geometry is fixed by direct alignment against the matching reference.
 // Re-encode substitutions against immutable stored DNA, without realigning or
 // changing a single column. Insertions/deletions keep exactly their geometry.
@@ -911,9 +948,19 @@ struct SearchScratch {
                used.capacity() + sketchCandidates.capacityBytes();
     }
 };
+struct TargetFilter {
+    uint32_t begin = 0;
+    const std::vector<uint8_t> *excluded = nullptr;
+    const std::vector<uint32_t> *failed = nullptr;
+    bool allows(uint32_t id) const {
+        return id >= begin && (!excluded || !(*excluded)[id]) &&
+               (!failed || !std::binary_search(failed->begin(), failed->end(), id));
+    }
+};
 void sketchShortlist(const std::string &query, const SketchIndex &index,
                      const detail::CandidateSketcher &sketcher, const Options &o,
-                     uint32_t before, SearchScratch &scratch, Work &work) {
+                     uint32_t before, SearchScratch &scratch, Work &work,
+                     const TargetFilter *filter = nullptr) {
     ++work.sketch_queries;
     auto &groups = scratch.sketchCandidates;
     groups.reset();
@@ -928,7 +975,7 @@ void sketchShortlist(const std::string &query, const SketchIndex &index,
         for (uint32_t p = 0; p < list->size(); ++p) {
             ++work.sketch_visits;
             uint32_t block = list->data()[p].block;
-            if (block < before) ++groups.touch(block).count;
+            if (block < before && (!filter || filter->allows(block))) ++groups.touch(block).count;
         }
     }
     work.sketch_groups += groups.groups.size();
@@ -1004,8 +1051,10 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
                           uint32_t before = NONE, SearchMode mode = SearchMode::Path, SearchTrace *trace = nullptr,
                           const SketchIndex *sketchIndex = nullptr,
                           const detail::CandidateSketcher *sketcher = nullptr,
-                          uint32_t forceTarget = NONE, bool onlyTarget = false) {
+                          uint32_t forceTarget = NONE, bool onlyTarget = false,
+                          const TargetFilter *filter = nullptr, SearchEvidence *evidence = nullptr) {
     const bool full=mode==SearchMode::Whole;
+    if (evidence) evidence->stable.clear();
     // Equality of a very short residual is not evidence of locus homology.
     // Preserve it as its own occurrence instead of joining unrelated 1-bp ends.
     if (q.size() < o.min_match || !knownSequence(q)) {
@@ -1016,22 +1065,25 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
     bool reverse = rc < q;
     const auto &canonical = reverse ? rc : q;
     auto same = exact.lookup(reps, canonical);
-    if (same != NONE && same < before && (!onlyTarget || same == forceTarget)) {
+    if (same != NONE && same < before && (!onlyTarget || same == forceTarget) &&
+        (!filter || filter->allows(same))) {
         w.exact += q.size();
         if (trace)
             trace->event("exact", 0, q.size(), same, 0, q.size(), reverse,
                          std::to_string(q.size()) + "=");
-        return {{same,
+        std::vector<Match> matches{{same,
                  0,
                  uint32_t(q.size()),
                  0,
                  uint32_t(q.size()),
                  reverse,
                  {true, 0, std::to_string(q.size()) + "=", ""}}};
+        if (evidence)evidence->stable=matches;
+        return matches;
     }
     bool filterSketch = sketchIndex != nullptr;
     if (filterSketch) {
-        sketchShortlist(q, *sketchIndex, *sketcher, o, before, scratch, w);
+        sketchShortlist(q, *sketchIndex, *sketcher, o, before, scratch, w, filter);
         if (forceTarget != NONE) {
             scratch.shortlist.push_back(forceTarget);
             std::sort(scratch.shortlist.begin(), scratch.shortlist.end());
@@ -1049,6 +1101,7 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
                 trace->event("sketch", 0, q.size(), block, 0, reps[block].seq.size(), false);
     }
     auto admitted = [&](uint32_t block) {
+        if (filter && !filter->allows(block)) return false;
         if (onlyTarget && block != forceTarget) return false;
         if (!filterSketch || std::binary_search(scratch.shortlist.begin(), scratch.shortlist.end(), block))
             return true;
@@ -1198,6 +1251,7 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
         uint32_t left = std::min(qb, rb),
                  right = std::min(uint32_t(s.size()) - qe, uint32_t(r.size()) - re);
         uint32_t aqb = qb - left, aqe = qe + right, arb = rb - left, are = re + right;
+        const uint32_t coreQb=qb,coreQe=qe,coreRb=rb,coreRe=re;
         // The minimum is a property of a verified match, not of its exact
         // anchor core. A core shortened by terminal substitutions can still
         // support a full interval meeting every original acceptance criterion.
@@ -1207,6 +1261,7 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
             continue;
         }
         auto a = measuredAlign(r.substr(arb, are - arb), s.substr(aqb, aqe - aqb), o, w);
+        const bool maximalFailed=!a.ok;
         if (a.ok) {
             qb = aqb;
             qe = aqe;
@@ -1214,17 +1269,40 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
             re = are;
         } else if ((left || right) && std::min(qe-qb,re-rb)>=o.min_match)
             a = measuredAlign(r.substr(rb, re - rb), s.substr(qb, qe - qb), o, w);
+        bool terminalChecked=false;
+        auto storedMatch=[&]() {
+            auto stored=a;encodeStoredReference(reps[c.block],s,qb,rb,stored);
+            return Match{c.block,c.reverse ? uint32_t(q.size())-qe : qb,
+                         c.reverse ? uint32_t(q.size())-qb : qe,rb,re,c.reverse,std::move(stored)};
+        };
+        if (o.endpoint_search && !full && maximalFailed && (left || right)) {
+            // Keep the old guarded core as incumbent. A failed endpoint
+            // proposal must never erase a previously accepted core here.
+            if (a.ok && !guardTerminal(s,r,qb,qe,rb,re,a,o,w)) a.ok=false;
+            terminalChecked=true;
+            if (evidence && a.ok) {
+                auto original=storedMatch();
+                evidence->stable.push_back(original);result.push_back(original);
+                ++w.evidence_original_candidates;
+                if (trace)trace->event("evidence_original",original.qb,original.qe,original.block,
+                    original.rb,original.re,original.reverse,original.alignment.cigar,c.support,tried);
+            }
+            if (rescueEndpoints(r,s,c,coreQb,coreQe,coreRb,coreRe,o,w,qb,qe,rb,re,a) && trace)
+                trace->event("endpoint_recovered",c.reverse ? q.size()-qe : qb,
+                    c.reverse ? q.size()-qb : qe,c.block,rb,re,c.reverse,a.cigar,c.support,tried);
+        }
         if (!a.ok) {
             if (trace) trace->event("alignment_rejected", c.reverse ? q.size()-qe : qb,
                 c.reverse ? q.size()-qb : qe, c.block, rb, re, c.reverse, ".", c.support, tried);
             continue;
         }
-        if (!guardTerminal(s,r,qb,qe,rb,re,a,o,w)) {
+        if (!terminalChecked && !guardTerminal(s,r,qb,qe,rb,re,a,o,w)) {
             if (trace) trace->event("terminal_rejected", c.reverse ? q.size()-qe : qb,
                 c.reverse ? q.size()-qb : qe, c.block, rb, re, c.reverse, ".", c.support, tried);
             continue;
         }
         check(std::min(qe-qb,re-rb)>=o.min_match,"accepted match below minimum evidence length");
+        if (evidence && !terminalChecked)evidence->stable.push_back(storedMatch());
         encodeStoredReference(reps[c.block],s,qb,rb,a);
         uint32_t fqb = c.reverse ? uint32_t(q.size()) - qe : qb,
                  fqe = c.reverse ? uint32_t(q.size()) - qb : qe;
@@ -1234,7 +1312,15 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
     }
     // Within-batch targets are not canonical representatives yet. Keep their
     // verified alternatives until projection/direct validation has succeeded.
-    if (mode==SearchMode::Path) result=selectMatches(std::move(result),trace,"overlap_rejected");
+    if (evidence) {
+        if (mode==SearchMode::Path)
+            evidence->stable=selectMatches(std::move(evidence->stable),nullptr,"stable_overlap_rejected");
+        std::sort(evidence->stable.begin(),evidence->stable.end(),[](const Match &a,const Match &b) {
+            return std::tie(a.qb,a.block,a.reverse)<std::tie(b.qb,b.block,b.reverse);
+        });
+        auto count=result.size();result=deduplicateMatches(std::move(result));
+        w.evidence_duplicate_candidates+=count-result.size();
+    } else if (mode==SearchMode::Path) result=selectMatches(std::move(result),trace,"overlap_rejected");
     if (trace) for (const auto &m:result)
         trace->event("accepted",m.qb,m.qe,m.block,m.rb,m.re,m.reverse,m.alignment.cigar);
     std::sort(result.begin(), result.end(), [](const Match &a, const Match &b) {
@@ -1247,13 +1333,14 @@ std::vector<Match> search(const std::string &q, const std::vector<Rep> &reps, co
 // are intersected with query seeds. This bounds work by active candidates.
 struct RescueSeeds {
     std::vector<std::vector<Seed>> seeds;
-    void add(const std::vector<Rep> &reps, size_t begin, const Options &o) {
+    void add(const std::vector<Rep> &reps, size_t begin, const Options &o,
+             const std::vector<uint8_t> *excluded = nullptr) {
         if (!o.rescue_anchor_scale) return;
         seeds.resize(reps.size());
         std::vector<std::string> errors(o.threads);
 #pragma omp parallel for schedule(dynamic, 32)
         for (size_t i = begin; i < reps.size(); ++i) try {
-            if (reps[i].seq.size() < o.min_match) continue;
+            if (reps[i].seq.size() < o.min_match || (excluded && (*excluded)[i])) continue;
             scanSeeds(reps[i].matching(), o.k, o.rescue_anchor_scale,
                       [&](Seed s) { seeds[i].push_back(s); });
             std::sort(seeds[i].begin(), seeds[i].end(), [](const Seed &a, const Seed &b) {
@@ -1281,11 +1368,13 @@ struct RescueSeeds {
         return n;
     }
 };
+#include "block_graph_dense_capacity.inc"
 std::vector<Match> rescueGaps(const std::string &query, std::vector<Match> primary,
         const std::vector<Rep> &reps, const Exact &exact, const RescueSeeds &cached,
         const SketchIndex &sketchIndex, const detail::CandidateSketcher &sketcher,
         const Options &o, Work &work, SearchScratch &scratch, uint32_t before,
-        SearchTrace *trace, uint32_t forceTarget = NONE) {
+        SearchTrace *trace, uint32_t forceTarget = NONE, const TargetFilter *filter = nullptr,
+        const std::vector<Match> *gapCoverage = nullptr, bool deferSelection = false) {
     if (!o.rescue_anchor_scale) return primary;
     std::vector<Match> recovered;
     auto gap = [&](uint32_t lo, uint32_t hi) {
@@ -1293,13 +1382,18 @@ std::vector<Match> rescueGaps(const std::string &query, std::vector<Match> prima
         auto q = query.substr(lo, hi-lo);
         if (!knownSequence(q)) return;
         ++work.rescue_queries;
-        sketchShortlist(q, sketchIndex, sketcher, o, before, scratch, work);
-        auto targets = scratch.shortlist;
-        if (forceTarget != NONE) {
-            targets.push_back(forceTarget);
-            std::sort(targets.begin(), targets.end());
-            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        if (gapCoverage) {
+            ++work.evidence_gap_queries;work.evidence_gap_bases+=hi-lo;
+            if (trace)trace->event("evidence_gap",lo,hi,NONE,0,0,false);
         }
+        sketchShortlist(q, sketchIndex, sketcher, o, before, scratch, work, filter);
+        auto targets = scratch.shortlist;
+        if (forceTarget != NONE) targets.push_back(forceTarget);
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        targets.erase(std::remove_if(targets.begin(), targets.end(), [&](uint32_t id) {
+            return id >= reps.size() || id >= before || (filter && !filter->allows(id));
+        }), targets.end());
         if (trace) for (auto target : targets)
             trace->event("rescue_sketch", lo, hi, target, 0, reps[target].seq.size(), false);
         work.rescue_targets += targets.size();
@@ -1309,31 +1403,27 @@ std::vector<Match> rescueGaps(const std::string &query, std::vector<Match> prima
         std::sort(qseeds.begin(), qseeds.end(), [](const Seed &a, const Seed &b) { return a.key < b.key; });
         Index transient;
         auto options = o; options.anchor_scale = o.rescue_anchor_scale;
-        for (auto id : targets) {
-            check(id < cached.seeds.size(), "missing dense seed cache");
-            const auto &rs = cached.seeds[id];
-            size_t i=0,j=0;
-            while (i<qseeds.size() && j<rs.size()) {
-                if (qseeds[i].key<rs[j].key) { ++i; continue; }
-                if (rs[j].key<qseeds[i].key) { ++j; continue; }
-                auto key=rs[j].key;
-                while (j<rs.size() && rs[j].key==key) {
-                    const auto &s=rs[j++];
-                    Index::put(transient.shards[Index::shardFor(key)],
-                               {key,id,(s.pos<<1)|uint32_t(s.reverse),0},options);
-                }
-                while (i<qseeds.size() && qseeds[i].key==key) ++i;
-            }
-        }
+        buildDenseIndex(transient,qseeds,cached,targets,o,work,trace,lo,hi);
         // Candidate ranking, minimum support, edit acceptance and repeat
         // handling are the normal search rules, not truth-guided rescue.
         SearchTrace denseTrace;
         denseTrace.prefix = "rescue_attempt_"; denseTrace.offset = lo;
         auto checkedBefore = work.terminal_checked, trimmedBefore = work.terminal_trimmed;
+        auto alignmentsBefore = work.alignments, alignedBasesBefore = work.aligned_bases;
+        auto visitsBefore = work.visits, hitsBefore = work.hits;
+        auto groupsBefore = work.groups, prunedBefore = work.pruned_groups;
+        SearchEvidence denseEvidence;
         auto matches = search(q,reps,transient,exact,options,work,scratch,before,SearchMode::Path,
-                              trace ? &denseTrace : nullptr);
+                              trace ? &denseTrace : nullptr,nullptr,nullptr,NONE,false,filter,
+                              deferSelection ? &denseEvidence : nullptr);
         work.terminal_rescue_checked += work.terminal_checked-checkedBefore;
         work.terminal_rescue_trimmed += work.terminal_trimmed-trimmedBefore;
+        work.dense_alignments += work.alignments-alignmentsBefore;
+        work.dense_aligned_bases += work.aligned_bases-alignedBasesBefore;
+        work.dense_visits += work.visits-visitsBefore;
+        work.dense_hits += work.hits-hitsBefore;
+        work.dense_groups += work.groups-groupsBefore;
+        work.dense_pruned_groups += work.pruned_groups-prunedBefore;
         if (trace) trace->rows += denseTrace.rows;
         for (auto &m : matches) {
             m.qb += lo; m.qe += lo;
@@ -1343,32 +1433,69 @@ std::vector<Match> rescueGaps(const std::string &query, std::vector<Match> prima
             recovered.push_back(std::move(m));
         }
     };
-    uint32_t end=0;
-    for (const auto &m : primary) {
-        if (m.qb>end) gap(end,m.qb);
-        end=std::max(end,m.qe);
-    }
-    gap(end,uint32_t(query.size()));
+    for (auto bounds:evidenceGaps(query.size(),gapCoverage ? *gapCoverage : primary,o.min_match))
+        gap(bounds.first,bounds.second);
     for (auto &m : recovered) primary.push_back(std::move(m));
     std::sort(primary.begin(),primary.end(),[](const Match &a,const Match &b) {
         return std::tie(a.qb,a.qe,a.block)<std::tie(b.qb,b.qe,b.block);
     });
     return primary;
 }
+
+// One orchestration point for historical and within-batch searches. Extension
+// hypotheses cannot cancel the old discovery schedule. They still compete
+// normally at final selection; no old mapping is permanently locked.
+std::vector<Match> searchWithRescue(const std::string &query,const std::vector<Rep> &reps,
+        const Index &index,const Exact &exact,const RescueSeeds &cached,
+        const SketchIndex &sketchIndex,const detail::CandidateSketcher &sketcher,
+        const Options &o,Work &work,SearchScratch &scratch,uint32_t before=NONE,
+        SearchMode mode=SearchMode::Path,SearchTrace *trace=nullptr,uint32_t forceTarget=NONE,
+        const TargetFilter *filter=nullptr) {
+    SearchEvidence evidence;auto capture=o.preserve_evidence ? &evidence : nullptr;
+    auto matches=search(query,reps,index,exact,o,work,scratch,before,mode,trace,
+        o.sketch=="none" ? nullptr : &sketchIndex,&sketcher,forceTarget,false,filter,capture);
+    matches=rescueGaps(query,std::move(matches),reps,exact,cached,sketchIndex,sketcher,o,work,
+        scratch,before,trace,forceTarget,filter,capture ? &capture->stable : nullptr,bool(capture));
+    if (capture) {
+        auto count=matches.size();matches=deduplicateMatches(std::move(matches));
+        work.evidence_duplicate_candidates+=count-matches.size();
+        work.evidence_joint_candidates+=matches.size();
+        if (mode==SearchMode::Path)matches=selectMatches(std::move(matches),trace,"evidence_overlap_rejected");
+        if (trace)for (const auto &m:matches)
+            trace->event("evidence_selected",m.qb,m.qe,m.block,m.rb,m.re,m.reverse,m.alignment.cigar);
+        std::sort(matches.begin(),matches.end(),[](const Match &a,const Match &b) {
+            return std::tie(a.qb,a.qe,a.block)<std::tie(b.qb,b.qe,b.block);
+        });
+    }
+    return matches;
+}
 struct BatchPlacement {
     Match match;
     bool created; // This interval created its canonical representative directly.
 };
 using BatchMappings = std::vector<std::vector<BatchPlacement>>;
+struct FailedProjection {
+    uint32_t qb, qe, block;
+    uint64_t revision;
+};
+using FailedProjections = std::vector<std::vector<FailedProjection>>;
 
 BatchMappings commitLocalMatches(const std::vector<Rep> &local,
                                 const std::vector<std::vector<Match>> &proposals,
                                 std::vector<Rep> &reps, Exact &exact, const Options &o,
-                                std::vector<Work> &work, std::vector<SearchTrace> *traces) {
+                                std::vector<Work> &work, std::vector<SearchTrace> *traces,
+                                FailedProjections *failed = nullptr) {
     BatchMappings maps(local.size());
     const size_t oldRepresentatives=reps.size();
     for (uint32_t i = 0; i < local.size(); ++i) {
         const auto &sequence = local[i].seq;
+        auto traceMap=[&]() {
+            if (traces)for (const auto &piece:maps[i]) {
+                const auto &m=piece.match;
+                (*traces)[i].event("commit_map",m.qb,m.qe,m.block,m.rb,m.re,m.reverse,
+                                   m.alignment.cigar,piece.created ? 1 : 0);
+            }
+        };
         auto privateInterval = [&](uint32_t lo, uint32_t hi) {
             if (lo == hi) return;
             auto seq = sequence.substr(lo, hi - lo), rc = reverseComplement(seq);
@@ -1391,16 +1518,29 @@ BatchMappings commitLocalMatches(const std::vector<Rep> &local,
         if (same != NONE) {
             maps[i].push_back({{same, 0, uint32_t(sequence.size()), 0, uint32_t(sequence.size()),
                                false, {true, 0, std::to_string(sequence.size()) + "=", ""}}, false});
+            if (traces)(*traces)[i].event("commit_exact",0,sequence.size(),same,0,sequence.size(),
+                                         false,std::to_string(sequence.size())+"=");
+            traceMap();
             continue;
         }
         std::vector<Match> accepted;
+        uint64_t candidateOrdinal=0;
         for (const auto &candidate : proposals[i]) {
+            ++candidateOrdinal;
             check(candidate.block < i, "batch projection must target an earlier residual");
+            // This one diagnostic stage uses a LOCAL target ID. All subsequent
+            // commit stages use canonical IDs; support/rank link candidate/piece.
+            if (traces)(*traces)[i].event("commit_source",candidate.qb,candidate.qe,candidate.block,
+                candidate.rb,candidate.re,candidate.reverse,candidate.alignment.cigar,candidateOrdinal);
             auto querySpans = detail::alignmentSpans(candidate.qb, candidate.qe,
                 candidate.rb, candidate.re, candidate.reverse, parse(candidate.alignment.cigar), true);
+            uint64_t pieceOrdinal=0;
             for (const auto &target : maps[candidate.block]) {
+                ++pieceOrdinal;
                 const auto &t = target.match;
                 if (candidate.rb >= t.qe || candidate.re <= t.qb) continue;
+                if (traces)(*traces)[i].event("commit_target",t.qb,t.qe,t.block,t.rb,t.re,t.reverse,
+                                            t.alignment.cigar,candidateOrdinal,pieceOrdinal);
                 if (!target.created && o.batch_matching == "local") {
                     ++work[i].batch_nonroot_skipped;
                     continue;
@@ -1421,32 +1561,37 @@ BatchMappings commitLocalMatches(const std::vector<Rep> &local,
                     if (!p.ok) {
                         ++work[i].batch_project_rejected;
                         if (traces) (*traces)[i].event("project_no_shared_columns",candidate.qb,candidate.qe,
-                                                     t.block,t.rb,t.re,candidate.reverse != t.reverse);
+                                                     t.block,t.rb,t.re,candidate.reverse != t.reverse,".",candidateOrdinal,pieceOrdinal);
                         continue;
                     }
                     bool reverse = candidate.reverse != t.reverse;
                     auto query = sequence.substr(p.qb, p.qe - p.qb);
                     if (reverse) query = reverseComplement(query);
                     if (traces) {
-                        (*traces)[i].event("projected", p.qb, p.qe, t.block, p.rb, p.re, reverse);
+                        (*traces)[i].event("projected", p.qb, p.qe, t.block, p.rb, p.re, reverse,".",candidateOrdinal,pieceOrdinal);
                         if (candidate.rescued) (*traces)[i].event("rescue_projected", p.qb, p.qe,
                                                                 t.block, p.rb, p.re, reverse);
                     }
                     // Composition is a coordinate proposal only. Never transfer
                     // an approximate homology relationship without direct proof.
+                    auto rememberFailure = [&]() {
+                        if (failed) (*failed)[i].push_back({p.qb,p.qe,t.block,reps[t.block].profile.revision});
+                    };
                     auto alignment = measuredAlign(reps[t.block].matching().substr(p.rb, p.re - p.rb),
                                                    query, o, work[i]);
                     if (!alignment.ok) {
+                        rememberFailure();
                         ++work[i].batch_project_rejected;
                         if (traces) (*traces)[i].event("project_rejected", p.qb, p.qe, t.block,
-                                                     p.rb, p.re, reverse);
+                                                     p.rb, p.re, reverse,".",candidateOrdinal,pieceOrdinal);
                         continue;
                     }
                     uint32_t gqb=0,gqe=query.size(),grb=p.rb,gre=p.re;
                     if (!guardTerminal(query,reps[t.block].matching(),gqb,gqe,grb,gre,alignment,o,work[i],true)) {
+                        rememberFailure();
                         ++work[i].batch_project_rejected;
                         if (traces) (*traces)[i].event("project_terminal_rejected",p.qb,p.qe,t.block,
-                                                     p.rb,p.re,reverse);
+                                                     p.rb,p.re,reverse,".",candidateOrdinal,pieceOrdinal);
                         continue;
                     }
                     uint32_t pqb=reverse ? p.qe-gqe : p.qb+gqb,
@@ -1459,9 +1604,10 @@ BatchMappings commitLocalMatches(const std::vector<Rep> &local,
                         auto direct=detail::alignmentSpans(pqb,pqe,grb,gre,reverse,
                                                            parse(alignment.cigar),false);
                         if (!detail::agreesWithProjection(querySpans,repSpans,direct)) {
+                            rememberFailure();
                             ++work[i].batch_project_rejected;
                             if (traces) (*traces)[i].event("project_context_rejected",pqb,pqe,t.block,
-                                                         grb,gre,reverse,alignment.cigar);
+                                                         grb,gre,reverse,alignment.cigar,candidateOrdinal,pieceOrdinal);
                             continue;
                         }
                     }
@@ -1470,6 +1616,8 @@ BatchMappings commitLocalMatches(const std::vector<Rep> &local,
                     projected = {t.block, pqb, pqe, grb, gre, reverse, std::move(alignment)};
                 }
                 projected.rescued = candidate.rescued;
+                if (traces)(*traces)[i].event("commit_validated",projected.qb,projected.qe,projected.block,
+                    projected.rb,projected.re,projected.reverse,projected.alignment.cigar,candidateOrdinal,pieceOrdinal);
                 accepted.push_back(std::move(projected));
             }
         }
@@ -1498,9 +1646,12 @@ BatchMappings commitLocalMatches(const std::vector<Rep> &local,
             maps[i].push_back({std::move(m), false});
         }
         privateInterval(end, uint32_t(sequence.size()));
+        traceMap();
     }
     return maps;
 }
+
+#include "block_graph_recheck.inc"
 
 struct Contig {
     uint32_t genome;
@@ -1564,6 +1715,7 @@ struct Task {
     Work work;
     uint64_t fingerprint = 0;
 };
+#include "block_graph_context.inc"
 struct Residual {
     uint32_t task, qb, qe, local;
     bool reverse;
@@ -2032,10 +2184,20 @@ void build(const Options &o) {
           "terminal check requires window k..4096, identity in (0,1], local/verified matching");
     check(!o.rescue_anchor_scale || (o.rescue_anchor_scale < o.anchor_scale && o.sketch != "none" &&
           o.batch_matching != "whole"), "rescue requires denser anchors, a Sketch backend and local/verified matching");
+    check(o.rescue_postings == "shared" || o.rescue_postings == "target" || o.rescue_postings == "expanded",
+          "invalid dense posting mode");
     check(o.batch_matching == "whole" || o.batch_matching == "local" || o.batch_matching == "verified",
           "invalid batch matching mode");
     check(!o.representative_consensus || o.batch_matching=="verified",
           "representative consensus requires verified batch matching");
+    check(!o.postcommit_recheck || (o.batch_matching=="verified" && o.within_batch),
+          "postcommit recheck requires verified within-batch matching");
+    check(!o.context_rescue || (o.batch_matching=="verified" && uint64_t(o.max_tile)>=3ULL*o.min_match),
+          "context rescue requires verified matching and max-tile >= 3 * min-match");
+    check(!o.endpoint_search || o.batch_matching!="whole",
+          "endpoint search requires local or verified matching");
+    check(!o.preserve_evidence || (o.endpoint_search && o.batch_matching!="whole"),
+          "evidence preservation requires endpoint search and local/verified matching");
     check(!o.diagnose_search || (o.max_tile <= 8192 && o.identity >= .9),
           "diagnostic alignments require max-tile<=8192 and identity>=0.9");
     check(o.batch && o.threads && o.threads <= 1024,
@@ -2115,7 +2277,7 @@ void build(const Options &o) {
         traceBatches.open(path("trace_batches.tsv"));
         check(traceOrigins && traceSearch && traceBatches, "cannot create trace outputs");
         traceOrigins << "node\tcontig\tstart\tend\tstrand\n";
-        traceSearch << "query\ttarget_space\tstage\tqb\tqe\tblock\trb\tre\tstrand\tcigar\tsupport\trank\n";
+        traceSearch << "query\ttarget_space\tstage\tqb\tqe\tblock\trb\tre\tstrand\tcigar\tsupport\trank\tcoordinate_query\n";
         traceBatches << "batch\tfirst_genome\tgenomes\tsnapshot_representatives\tqueries\tlocal_residuals\n";
     }
     auto traceOrigin = [&](const std::string &node, uint64_t contig, uint32_t begin,
@@ -2125,12 +2287,44 @@ void build(const Options &o) {
                          << '\t' << (reverse ? '-' : '+') << '\n';
     };
     auto traceRows = [&](const std::string &node, const std::string &space,
-                         const SearchTrace &trace) {
+                         const SearchTrace &trace, const std::vector<uint32_t> *remap = nullptr,
+                         const std::string &retiredSpace = "") {
         size_t start = 0;
+        std::string sourceTarget;
         while (start < trace.rows.size()) {
             auto end = trace.rows.find('\n', start);
-            traceSearch << node << '\t' << space << '\t'
-                        << trace.rows.substr(start, end + 1 - start);
+            auto row=trace.rows.substr(start,end+1-start);
+            std::string targetSpace=space;
+            std::string coordinateQuery=node;
+            // Source proposals address the within-batch library, not the
+            // canonical representatives used by all other commit events.
+            const bool localSource=row.compare(0,14,"commit_source\t")==0;
+            if (localSource) {
+                auto split=node.rfind('_');
+                check(split!=std::string::npos && node[0]=='L',"invalid local commit trace node");
+                targetSpace=node.substr(0,split+1);
+                auto fields=tabFields<10>(row);
+                sourceTarget=targetSpace+std::string(fields[3]);
+            }
+            if (row.compare(0,14,"commit_target\t")==0) {
+                check(!sourceTarget.empty(),"target map trace without source proposal");
+                // query owns this diagnostic event; the target-map CIGAR has
+                // its own explicit local coordinate system.
+                coordinateQuery=sourceTarget;
+            }
+            if (!localSource && remap && !remap->empty()) {
+                size_t begin=0;
+                for (unsigned i=0;i<3;++i)begin=row.find('\t',begin)+1;
+                auto stop=row.find('\t',begin);
+                auto id=parseNumber<uint32_t>(std::string_view(row).substr(begin,stop-begin));
+                if (id!=NONE) {
+                    check(id<remap->size(),"trace target outside recheck remap");
+                    if ((*remap)[id]==NONE)targetSpace=retiredSpace;
+                    else row.replace(begin,stop-begin,std::to_string((*remap)[id]));
+                }
+            }
+            row.pop_back();
+            traceSearch << node << '\t' << targetSpace << '\t' << row << '\t' << coordinateQuery << '\n';
             start = end + 1;
         }
     };
@@ -2141,6 +2335,8 @@ void build(const Options &o) {
     Exact exact;
     std::vector<ContigInfo> contigInfos;
     Work totals;
+    PostcommitStats postcommit;
+    ObservedContexts contexts;
     std::vector<SearchScratch> searchScratch(o.threads);
     uint64_t bases = 0, occurrences = 0, variantPostings = 0;
     uint64_t queryTasks = 0, distinctQueries = 0, reusedQueryBases = 0;
@@ -2315,14 +2511,9 @@ void build(const Options &o) {
         for (size_t u = 0; u < uniqueQueries.size(); ++u)
             try {
                 size_t i = uniqueQueries[u];
-                tasks[i].matches = search(tasks[i].seq, reps, index, exact, o, tasks[i].work,
+                tasks[i].matches = searchWithRescue(tasks[i].seq,reps,index,exact,rescueSeeds,sketchIndex,sketcher,o,tasks[i].work,
                                           searchScratch[omp_get_thread_num()], NONE, SearchMode::Path,
-                                          o.trace_search && queryTraces[i].enabled ? &queryTraces[i] : nullptr,
-                                          o.sketch == "none" ? nullptr : &sketchIndex, &sketcher);
-                if (o.rescue_anchor_scale)
-                    tasks[i].matches = rescueGaps(tasks[i].seq,std::move(tasks[i].matches),reps,
-                        exact,rescueSeeds,sketchIndex,sketcher,o,tasks[i].work,
-                        searchScratch[omp_get_thread_num()],NONE,o.trace_search && queryTraces[i].enabled ? &queryTraces[i] : nullptr);
+                                          o.trace_search && queryTraces[i].enabled ? &queryTraces[i] : nullptr);
             } catch (const std::exception &e) {
                 errors[omp_get_thread_num()] = e.what();
             }
@@ -2355,6 +2546,10 @@ void build(const Options &o) {
         queryGroupTime += grouping;
         queryExecuteTime += executing;
         queryScatterTime += elapsed(scatterStart);
+        // Occurrence-specific halos must not use the tile-DNA reuse cache:
+        // identical short cores can occur in different genomic contexts.
+        if (o.context_rescue)
+            contexts.recover(tasks,reps,index,exact,rescueSeeds,sketchIndex,sketcher,o,searchScratch);
         double querying = elapsed(timer);
         timer = Clock::now();
         std::vector<Rep> local;
@@ -2436,15 +2631,10 @@ void build(const Options &o) {
             for (uint32_t i = 0; i < local.size(); ++i)
                 try {
                     proposals[i] =
-                        search(local[i].seq, local, localIndex, localExact, o, localWork[i],
+                        searchWithRescue(local[i].seq,local,localIndex,localExact,localRescue,localSketch,sketcher,o,localWork[i],
                                searchScratch[omp_get_thread_num()], i,
                                o.batch_matching == "whole" ? SearchMode::Whole : SearchMode::Proposals,
-                               o.trace_search && localTraces[i].enabled ? &localTraces[i] : nullptr,
-                               o.sketch == "none" ? nullptr : &localSketch, &sketcher);
-                    if (o.rescue_anchor_scale)
-                        proposals[i] = rescueGaps(local[i].seq,std::move(proposals[i]),local,
-                            localExact,localRescue,localSketch,sketcher,o,localWork[i],
-                            searchScratch[omp_get_thread_num()],i,o.trace_search && localTraces[i].enabled ? &localTraces[i] : nullptr);
+                               o.trace_search && localTraces[i].enabled ? &localTraces[i] : nullptr);
                 } catch (const std::exception &e) {
                     errors[omp_get_thread_num()] = e.what();
                 }
@@ -2468,11 +2658,39 @@ void build(const Options &o) {
             std::vector<SearchTrace> committedTraces(o.trace_search ? local.size() : 0);
             if (o.trace_search) for (size_t i = 0; i < local.size(); ++i)
                 committedTraces[i].enabled = localTraces[i].enabled;
+            FailedProjections failed(o.postcommit_recheck ? local.size() : 0);
             auto maps = commitLocalMatches(local, proposals, reps, exact, o, localWork,
-                                            o.trace_search ? &committedTraces : nullptr);
+                                            o.trace_search ? &committedTraces : nullptr,
+                                            o.postcommit_recheck ? &failed : nullptr);
+            std::vector<uint32_t> remap;
+            const auto retiredSpace="retired_b"+std::to_string(batchStart)+"_";
+            if (o.postcommit_recheck) {
+                std::vector<uint32_t> multiplicity(local.size(),0);
+                for (const auto &f:residuals) {
+                    check(multiplicity[f.local]!=NONE,"residual multiplicity overflow");
+                    ++multiplicity[f.local];
+                }
+                // Preserve origins for provisional roots referenced by failed
+                // diagnostics even when recovery retires/renumbers them. Live
+                // trace targets below are translated to final representative IDs.
+                if (o.trace_search)for (size_t i=0;i<maps.size();++i) {
+                    const auto &f=localOrigins[i];const auto &task=tasks[f.task];
+                    uint32_t length=f.qe-f.qb;
+                    for (const auto &p:maps[i])if (p.created) {
+                        const auto &m=p.match;
+                        uint32_t lo=f.reverse ? length-m.qe : m.qb;
+                        uint32_t hi=f.reverse ? length-m.qb : m.qe;
+                        traceOrigin(retiredSpace+std::to_string(m.block),task.contig,
+                            task.start+f.qb+lo,task.start+f.qb+hi,m.reverse!=f.reverse);
+                    }
+                }
+                remap=recheckPrivateRoots(maps,proposals,multiplicity,failed,reps,exact,oldReps,
+                    index,sketchIndex,rescueSeeds,sketcher,o,localWork,searchScratch,
+                    o.trace_search ? &committedTraces : nullptr,postcommit);
+            }
             if (o.trace_search)
                 for (size_t i = 0; i < local.size(); ++i)
-                    traceRows(localSpace + std::to_string(i), "R", committedTraces[i]);
+                    traceRows(localSpace + std::to_string(i), "R", committedTraces[i],&remap,retiredSpace);
             std::vector<bool> seen(local.size(), false);
             for (const auto &f : residuals) {
                 auto &task = tasks[f.task];
@@ -2755,6 +2973,7 @@ void build(const Options &o) {
         rescueSeeds.add(reps, oldReps, o);
         rescueSeeds.refresh(reps,changedConsensus,o);
         sketchIndexTime += elapsed(sketchTimer);
+        if (o.context_rescue) contexts.capture(tasks,sketcher,o);
         variantPostings = index.variants;
         double indexing = elapsed(timer);
         // These buffers were allocated by many workers. Release their nested
@@ -2948,10 +3167,72 @@ void build(const Options &o) {
     metric("diagnose_search", o.diagnose_search ? 1 : 0);
     metric("min_span_tiles", o.min_span_tiles ? 1 : 0);
     metric("representative_consensus",o.representative_consensus ? 1 : 0);
+    metric("postcommit_recheck",o.postcommit_recheck ? 1 : 0);
+    metric("postcommit_eligible_roots",postcommit.eligible);
+    metric("postcommit_shared_roots_skipped",postcommit.shared_skipped);
+    metric("postcommit_query_bases",postcommit.query_bases);
+    metric("postcommit_unchanged_failed_targets_skipped",postcommit.failed_targets);
+    metric("postcommit_recovered_roots",postcommit.recovered);
+    metric("postcommit_recovered_query_bases",postcommit.recovered_bases);
+    metric("postcommit_retired_representatives",postcommit.retired);
+    metric("postcommit_private_tails",postcommit.tails);
+    metric("postcommit_new_targets",postcommit.new_targets);
+    metric("postcommit_alignment_calls",postcommit.alignments);
+    metric("postcommit_alignment_input_bases",postcommit.aligned_bases);
+    metric("postcommit_index_seconds",postcommit.index_seconds);
+    metric("postcommit_seconds",postcommit.seconds);
+    metric("context_rescue",o.context_rescue ? 1 : 0);
+    metric("context_windows",contexts.dna.size());
+    metric("context_stored_bases",contexts.stats.stored_bases);
+    metric("context_duplicate_junctions",contexts.stats.duplicates);
+    metric("context_queries",contexts.stats.queries);
+    metric("context_query_bases",contexts.stats.query_bases);
+    metric("context_parent_matches",contexts.stats.parents);
+    metric("context_projected_children",contexts.stats.projected);
+    metric("context_projection_rejected",contexts.stats.rejected);
+    metric("context_recovered_bases",contexts.stats.recovered_bases);
+    metric("context_recovered_short_children",contexts.stats.short_children);
+    metric("context_alignment_calls",contexts.stats.alignments);
+    metric("context_alignment_input_bases",contexts.stats.aligned_bases);
+    metric("context_exact_query_bases",contexts.stats.exact_query_bases);
+    metric("context_query_seconds",contexts.stats.query_seconds);
+    metric("context_capture_seconds",contexts.stats.capture_seconds);
+    metric("endpoint_search",o.endpoint_search ? 1 : 0);
+    metric("preserve_evidence",o.preserve_evidence ? 1 : 0);
+    metric("evidence_original_candidates",totals.evidence_original_candidates);
+    metric("evidence_gap_queries",totals.evidence_gap_queries);
+    metric("evidence_gap_bases",totals.evidence_gap_bases);
+    metric("evidence_joint_candidates",totals.evidence_joint_candidates);
+    metric("evidence_duplicate_candidates",totals.evidence_duplicate_candidates);
+    metric("endpoint_searches",totals.endpoint_searches);
+    metric("endpoint_core_calls",totals.endpoint_core_calls);
+    metric("endpoint_wavefront_states",totals.endpoint_wavefront_states);
+    metric("endpoint_wavefront_base_comparisons",totals.endpoint_wavefront_bases);
+    metric("endpoint_proposals",totals.endpoint_proposals);
+    metric("endpoint_truncated",totals.endpoint_truncated);
+    metric("endpoint_verified",totals.endpoint_verified);
+    metric("endpoint_anchor_rejected",totals.endpoint_anchor_rejected);
+    metric("endpoint_recovered",totals.endpoint_recovered);
     metric("consensus_dense_profiles",consensusProfiles);
     metric("consensus_profile_buffer_bytes",consensusBytes);
     metric("consensus_changed_bases",consensusChanged);
     metric("rescue_anchor_scale",o.rescue_anchor_scale);
+    metric("rescue_posting_mode",o.rescue_postings=="shared" ? 0 : o.rescue_postings=="target" ? 1 : 2);
+    metric("dense_postings_offered",totals.dense_postings_offered);
+    metric("dense_postings_kept",totals.dense_postings_kept);
+    metric("dense_postings_shared",totals.dense_postings_shared);
+    metric("dense_postings_target",totals.dense_postings_target);
+    metric("dense_postings_expanded",totals.dense_postings_expanded);
+    metric("dense_anchors_offered",totals.dense_anchors_offered);
+    metric("dense_anchors_kept",totals.dense_anchors_kept);
+    metric("dense_targets_competed",totals.dense_targets_competed);
+    metric("dense_targets_hidden",totals.dense_targets_hidden);
+    metric("dense_alignments",totals.dense_alignments);
+    metric("dense_aligned_bases",totals.dense_aligned_bases);
+    metric("dense_visits",totals.dense_visits);
+    metric("dense_hits",totals.dense_hits);
+    metric("dense_groups",totals.dense_groups);
+    metric("dense_pruned_groups",totals.dense_pruned_groups);
     metric("rescue_queries",totals.rescue_queries);
     metric("rescue_targets",totals.rescue_targets);
     metric("rescue_aligned_bases",totals.rescue_bases);
