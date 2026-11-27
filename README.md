@@ -74,6 +74,31 @@ After installing igraph, return to the RabbitTClust directory and run `./install
 
 Source builds also provide `clust-budget` for selecting a fixed number of real representatives and `clust-strict` for locally refining clusters under a retained-Sketch diameter bound. Both share RabbitSketch FracMinHash construction/cache support, use complete inverted indexes, and avoid distance matrices. See the [algorithm definitions, commands, outputs, and 233 validation protocol](benchmark/233_indexed/README.md). These targets can be disabled with `-DBUILD_INDEXED_MODES=OFF`.
 
+An experimental `block-graph` target constructs batch incremental homologous block
+graphs with positional anchors, bounded edit alignment, within-batch sharing and
+lossless contig paths. See the [algorithm, output format, tests and 233 species-labeled benchmark](benchmark/233_block_graph/README.md).
+Its input unit is now each FASTA record (`--input-unit record`, default), not
+each file; `--batch` counts sequences. Source file/record mappings are retained.
+Use `--input-unit file` only to reproduce the former assembly-batch semantics.
+`--compact-paths` stores the same graph as lossless interval paths without materializing
+every occurrence/edge row; `--expand GRAPH -o NEW_OUTPUT` materializes those rows on demand.
+Its positional index adapts MST/greedy's touched/epoch candidate counting, with
+deterministic parallel index shards and verified identical-query reuse.
+The quality-oriented default uses actual RabbitSketch **BinDash (64 bins)**,
+verified batch-local projection, dense gap rescue (scale 8), terminal checks
+(64 columns, identity 0.8), and substitution consensus of accepted members.
+Stored representative coordinates and exact sequence reconstruction are retained.
+This is the best validated Recall/F1 configuration, not a claim of highest
+Precision or 98% recall. See the [current results and explicit ablation switches](benchmark/233_block_graph/README.md#current-default-pipeline-2026-11-27).
+`--sketch kssd` selects the alternative local Sketch backend. Clustering defaults
+are unchanged; positional anchors and alignment still verify matches.
+It is a research prototype; species labels and lossless reconstruction do not establish local homology accuracy.
+`--coalesce GRAPH -o NEW_OUTPUT` is an optional, verified lossless postprocessor:
+it merges only universally adjacent oriented blocks and preserves all encoded
+position correspondences. `--trace-contigs 16,84` traces selected sequences in
+the full construction context without changing matching decisions.
+Disable it with `-DBUILD_BLOCK_GRAPH=OFF` if only clustering is needed.
+
 Facility Location uses **all input genomes as candidates by default** (`--candidates 0`). Use `--candidates 4000` to explicitly limit the pool, or `--candidate-list` to supply a fixed pool. With the default full pool, candidate sampling is skipped and `--selection-seed` does not change the selection for a fixed Sketch dataset.
 
 Facility selection uses safe hash-wise gain bounds, adaptive lazy batches, same-round query reuse, identical-Sketch score sharing, and AVX-512 posting counts when supported by the build target. `--progress` reports selection checkpoints; `--eager-init`, `--fixed-lazy-batch`, `--no-query-reuse`, `--no-sketch-dedup`, and `--scalar-counting` support matched verification. See the [optimization study](benchmark/233_methods/FACILITY_OPTIMIZATION_zh.md).

@@ -67,3 +67,12 @@ benchmark/results/containment_scc_233_20260815/*
 
 !discovery/
 !discovery/**
+!benchmark/233_block_graph/
+!benchmark/233_block_graph/*.py
+!benchmark/233_block_graph/*.cpp
+!benchmark/233_block_graph/*.h
+!benchmark/233_block_graph/*.md
+
+# Test/evaluation imports may create bytecode; publish source only.
+__pycache__/
+*.py[cod]

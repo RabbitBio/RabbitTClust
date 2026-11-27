@@ -13,6 +13,7 @@ option(USE_GREEDY "use greedy incremental cluster" ON)
 option(USE_DBSCAN "use DBSCAN density-based clustering" OFF)
 option(BUILD_CONTAINMENT_SCC "build directed FracMinHash containment-SCC module" ON)
 option(BUILD_INDEXED_MODES "build indexed budget selection and strict refinement" ON)
+option(BUILD_BLOCK_GRAPH "build batch incremental homologous block graph prototype" ON)
 
 
 
@@ -128,6 +129,9 @@ list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/indexed_clustering.cp
 list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/indexed_clustering_main.cpp")
 list(REMOVE_ITEM DIR_SRCS "src/indexed_clustering.cpp")
 list(REMOVE_ITEM DIR_SRCS "src/indexed_clustering_main.cpp")
+foreach(block_source block_graph.cpp block_graph_main.cpp block_graph_sketch.cpp)
+ list(REMOVE_ITEM DIR_SRCS "src/${block_source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/${block_source}")
+endforeach()
 
 # Exclude leiden.cpp from compilation (always exclude since Leiden is disabled)
 list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/leiden.cpp")
@@ -205,6 +209,74 @@ if(BUILD_INDEXED_MODES)
 		target_link_libraries(indexed-clustering-test rabbittclust_indexed)
 		add_test(NAME indexed-clustering-test COMMAND indexed-clustering-test)
 	endif()
+endif()
+
+if(BUILD_BLOCK_GRAPH)
+ add_library(rabbit_block_graph STATIC src/block_graph.cpp src/block_graph_sketch.cpp)
+ target_link_libraries(rabbit_block_graph PUBLIC z rabbitsketch_embedded)
+ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+  target_link_libraries(rabbit_block_graph PUBLIC stdc++fs)
+ endif()
+ add_executable(block-graph src/block_graph_main.cpp)
+ target_link_libraries(block-graph rabbit_block_graph)
+ add_executable(block-graph-probe benchmark/233_block_graph/probe_main.cpp)
+ target_link_libraries(block-graph-probe rabbit_block_graph)
+ add_executable(block-graph-bridge-probe benchmark/233_block_graph/bridge_probe_main.cpp)
+ target_link_libraries(block-graph-bridge-probe rabbit_block_graph)
+ add_executable(block-graph-interval-probe benchmark/233_block_graph/interval_probe_main.cpp)
+ target_link_libraries(block-graph-interval-probe rabbit_block_graph)
+ # Small-fixture order ablation only; does not change the graph builder.
+ add_executable(block-graph-order-distances benchmark/233_block_graph/order_distances.cpp)
+ target_link_libraries(block-graph-order-distances rabbitsketch_embedded z)
+ add_executable(block-graph-kssd-order-distances benchmark/233_block_graph/kssd_order_distances.cpp)
+ target_link_libraries(block-graph-kssd-order-distances rabbitsketch_embedded z)
+ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+  target_link_libraries(block-graph-kssd-order-distances stdc++fs)
+ endif()
+ install(TARGETS block-graph DESTINATION ./)
+ if(BUILD_TESTING)
+  add_executable(block-graph-tiling-test tests/block_graph_tiling_test.cpp)
+  target_include_directories(block-graph-tiling-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME block-graph-tiling-arithmetic COMMAND block-graph-tiling-test)
+  add_executable(block-graph-test tests/block_graph_test.cpp)
+  target_link_libraries(block-graph-test rabbit_block_graph)
+  add_test(NAME block-graph-test COMMAND block-graph-test)
+  find_program(BLOCK_GRAPH_PYTHON NAMES python3)
+  if(BLOCK_GRAPH_PYTHON)
+   add_test(NAME block-graph-integration COMMAND ${BLOCK_GRAPH_PYTHON}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/block_graph_integration.py $<TARGET_FILE:block-graph>)
+   add_test(NAME block-graph-external-adapters COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_external.py)
+   add_test(NAME block-graph-truth-probe COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_truth_probe.py
+    $<TARGET_FILE:block-graph-probe> $<TARGET_FILE:block-graph>)
+   add_test(NAME block-graph-rescue-error-audit COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_rescue_error_audit.py
+    $<TARGET_FILE:block-graph>)
+   add_test(NAME block-graph-order-ablation COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_order_ablation.py
+    $<TARGET_FILE:block-graph-order-distances>)
+   add_test(NAME block-graph-real-coordinate COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_real_graph_compare.py)
+   add_test(NAME block-graph-coalescing COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/block_graph_coalesce_test.py $<TARGET_FILE:block-graph>)
+   add_test(NAME block-graph-real-pair-arithmetic COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_real_pair_diagnose.py)
+   add_test(NAME block-graph-real-bridge-arithmetic COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_real_bridge_diagnose.py
+    $<TARGET_FILE:block-graph-bridge-probe>)
+   add_test(NAME block-graph-real-remaining-arithmetic COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_real_remaining_diagnose.py)
+   add_test(NAME block-graph-generalization-arithmetic COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_generalization_helpers.py
+    $<TARGET_FILE:block-graph-interval-probe>)
+   add_test(NAME block-graph-local-shadow COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_alf_stage_diagnosis.py
+    $<TARGET_FILE:block-graph>)
+   add_test(NAME block-graph-core-composition COMMAND ${BLOCK_GRAPH_PYTHON} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/233_block_graph/test_core_mechanisms.py)
+  endif()
+ endif()
 endif()
 
 if(BUILD_TESTING)
