@@ -1,4 +1,7 @@
 #include "SketchInfo.h"
+#include "bindash_index.h"
+#include "setsketch_clustering.h"
+#include <exception>
 #include "kseq.h"
 #include <fstream>
 #include <sstream>
@@ -189,7 +192,11 @@ static void initializeGenericSketch(
 	}else if(sketch_func == "FastKMV"){
 		info.fastKMV = new Sketch::FastKMV(std::max(sketch_size, 2), kmer_size, 42);
 	}else if(sketch_func == "ProbMinHash"){
-		info.probMinHash = new Sketch::ProbMinHash4(std::max(sketch_size, 2), kmer_size, 42, 0);
+		// This pipeline always supplies normalized k-mer frequencies. Set the
+		// metadata before insertion so empty/all-N or one-k-mer inputs do not
+		// retain UnweightedSet and fail native compatibility checks later.
+		info.probMinHash = new Sketch::ProbMinHash4(std::max(sketch_size, 2), kmer_size, 42, 0,
+			Sketch::Rank::WeightSemantics::UserSupplied);
 	}else if(sketch_func == "BinDash"){
 		const uint32_t groups = static_cast<uint32_t>((std::max(sketch_size, 64) + 63) / 64);
 		info.binDash = new Sketch::BinDash(groups, kmer_size, 16, 42);
@@ -353,17 +360,20 @@ static void rebuildKssdInvertedIndex(
 
 	#ifdef THREADPOOL_MINHASH
 struct SketchInput{
-	SketchInput(SketchInfo sketchInfoNew, string sketchFuncNew, char * seqNew, int indexNew): sketchInfo(sketchInfoNew), sketchFunc(sketchFuncNew), seq(seqNew), index(indexNew){}
+	SketchInput(SketchInfo sketchInfoNew, string sketchFuncNew, char * seqNew, int indexNew, rabbit_bindash::Builder* builder = nullptr, rabbit_setsketch::Builder* set_builder = nullptr): sketchInfo(sketchInfoNew), sketchFunc(sketchFuncNew), seq(seqNew), index(indexNew), bindash_builder(builder), setsketch_builder(set_builder){}
 
 	SketchInfo sketchInfo;
 	string sketchFunc;
 	char * seq;
 	int index;
+	rabbit_bindash::Builder* bindash_builder;
+	rabbit_setsketch::Builder* setsketch_builder;
 
 };
 
 struct SketchOutput{
 	SketchInfo sketchInfo;
+	std::exception_ptr error;
 	//int index;
 };
 
@@ -395,6 +405,14 @@ SketchOutput* sketchBySequence(SketchInput* input){
 	}
 	free(input->seq);
 	sketchInfo.id = input->index;
+	if (input->bindash_builder && sketchInfo.binDash) {
+		try { input->bindash_builder->append(*sketchInfo.binDash, input->index); }
+		catch (...) { output->error = std::current_exception(); }
+	}
+	if (input->setsketch_builder && sketchInfo.setSketch) {
+		try { input->setsketch_builder->append(*sketchInfo.setSketch, input->index); }
+		catch (...) { output->error = std::current_exception(); }
+	}
 	output->sketchInfo = sketchInfo;
 	return output;
 }
@@ -402,6 +420,12 @@ SketchOutput* sketchBySequence(SketchInput* input){
 
 void useThreadOutput(SketchOutput * output, vector<SketchInfo> &sketches){
 	if(output == nullptr) return;
+	if (output->error) {
+		auto error = output->error;
+		releaseSketchObjects(output->sketchInfo);
+		delete output;
+		std::rethrow_exception(error);
+	}
 	sketches.push_back(std::move(output->sketchInfo));
 	delete output;
 }
@@ -871,7 +895,7 @@ bool sketchSequencesWithKssd(const string inputFile, const int minLen, const int
 }
 
 
-bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index){
+bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index, rabbit_bindash::Builder* bindash_builder, rabbit_setsketch::Builder* setsketch_builder){
 	//cerr << "input File is: " << inputFile << endl;
 	//cerr << "in sketchSequences(), the minLen is: " << minLen << endl;
 	int sufIndex = inputFile.find_last_of('.');
@@ -939,7 +963,7 @@ bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen,
 			sketchInfo.OMH = omh;
 		}
 
-		threadPool.runWhenThreadAvailable(new SketchInput(sketchInfo, sketchFunc, seqCopy, index), sketchBySequence);
+		threadPool.runWhenThreadAvailable(new SketchInput(sketchInfo, sketchFunc, seqCopy, index, bindash_builder, setsketch_builder), sketchBySequence);
 
 		while(threadPool.outputAvailable()){
 			useThreadOutput(threadPool.popOutputWhenAvailable(), sketches);
@@ -1070,7 +1094,7 @@ bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen,
 	return true;
 }
 
-bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index){
+bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index, rabbit_bindash::Builder* bindash_builder, rabbit_setsketch::Builder* setsketch_builder){
 	fprintf(stderr, "-----input fileList, sketch by file\n");
 	fstream fs(inputFile);
 	if(!fs){
@@ -1085,6 +1109,7 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 
 	vector<SketchInfo> built(fileList.size());
 	vector<uint8_t> keep(fileList.size(), 0);
+	vector<std::exception_ptr> build_errors(fileList.size());
 	#pragma omp parallel for num_threads(threads) schedule(dynamic)
 	for(size_t i = 0; i < fileList.size(); ++i){
 		gzFile fp = gzopen(fileList[i].c_str(), "r");
@@ -1141,6 +1166,14 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 		gzclose(fp);
 		finalizeGenericSketch(info, sketchFunc, frequency_kmers, frequency_total);
 		if(info.totalSeqLength >= minLen){
+			if (bindash_builder && info.binDash) {
+				try { bindash_builder->append(*info.binDash, static_cast<uint32_t>(i)); }
+				catch (...) { build_errors[i] = std::current_exception(); }
+			}
+			if (setsketch_builder && info.setSketch) {
+				try { setsketch_builder->append(*info.setSketch, static_cast<uint32_t>(i)); }
+				catch (...) { build_errors[i] = std::current_exception(); }
+			}
 			built[i] = std::move(info);
 			keep[i] = 1;
 		}else{
@@ -1152,6 +1185,7 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 		}
 	}
 
+	for (const auto& error : build_errors) if (error) std::rethrow_exception(error);
 	for(size_t i = 0; i < built.size(); ++i){
 		if(!keep[i]) continue;
 		const uint32_t actual_id = static_cast<uint32_t>(sketches.size());

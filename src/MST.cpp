@@ -1,5 +1,6 @@
 #include <iostream>
 #include "MST.h"
+#include "mst_search.h"
 #include <stdio.h>
 #include <queue>
 #include "UnionFind.h"
@@ -58,9 +59,11 @@ struct DSU {
 
 
 vector<EdgeInfo> kruskalAlgorithm(vector<EdgeInfo>graph, int vertices){
-  UnionFind uf(vertices);
   vector<EdgeInfo>spanningTree;
   if(graph.size() <= 0) return spanningTree;
+  // Threshold pruning can leave many local batches empty. UnionFind owns raw
+  // arrays without a destructor, so allocate only after the empty fast path.
+  UnionFind uf(vertices);
   //sort(graph.begin(),graph.end(),comparator);
   spanningTree.push_back(graph[0]);
   uf.merge(graph[0].preNode,graph[0].sufNode);
@@ -214,7 +217,8 @@ vector<int> getNoiseNode(vector<PairInt> densePairArr, int alpha){
 
 
   // init from memory inverted index or dictFile and indexFile
-vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParameters info, const string folder_path, int start_index, bool no_dense, bool isContainment, int threads, int** &denseArr, int denseSpan, uint64_t* &aniArr, double threshold, KssdInvertedIndex* inverted_index){  int half_k = info.half_k;
+vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParameters info, const string folder_path, int start_index, bool no_dense, bool isContainment, int threads, int** &denseArr, int denseSpan, uint64_t* &aniArr, double threshold, KssdInvertedIndex* inverted_index, double max_distance){  int half_k = info.half_k;
+  validateMstCutoff(max_distance);
   int drlevel = info.drlevel;
   bool use64 = half_k - drlevel > 8 ? true : false;
   int kmer_size = half_k * 2;
@@ -226,6 +230,7 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
   
   // Precompute constants for distance calculation
   const double inv_kmer_size = 1.0 / kmer_size;
+  const MstCountBound count_bound(max_distance, kmer_size, isContainment);
   const double log_2 = log(2.0); 
   
   // Use memory index if available, otherwise load from file
@@ -512,6 +517,7 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
           continue;
         }
     
+        if (no_dense && !count_bound.mayPass(common, size0, size1)) continue;
         if(!isContainment){
           int denom = size0 + size1 - common;
           double jaccard;
@@ -557,7 +563,8 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
           threadsANI[thread_id][ANI]++;
         }
     
-        mstArr[thread_id].push_back(EdgeInfo{i, j, tmpDist});
+        if (max_distance == 1.0 || tmpDist <= max_distance)
+          mstArr[thread_id].push_back(EdgeInfo{i, j, tmpDist});
       }
     }    
     if(thread_id == 0){
@@ -714,6 +721,7 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
           continue;
         }
       
+        if (no_dense && !count_bound.mayPass(common, size0, size1)) continue;
         if(!isContainment){
           int denom = size0 + size1 - common;
           double jaccard;
@@ -753,7 +761,8 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
           aniArr[ANI]++;
         }
       
-        mstArr[0].push_back(EdgeInfo{i, j, tmpDist});
+        if (max_distance == 1.0 || tmpDist <= max_distance)
+          mstArr[0].push_back(EdgeInfo{i, j, tmpDist});
       }
       
     }
@@ -807,7 +816,8 @@ vector<EdgeInfo> compute_kssd_mst(vector<KssdSketchInfo>& sketches, KssdParamete
   return mst;
 }
 
-vector<EdgeInfo> modifyMST(vector<SketchInfo>& sketches, int start_index, int sketch_func_id, int threads, bool no_dense, int** &denseArr, int denseSpan, uint64_t* &aniArr){
+vector<EdgeInfo> modifyMST(vector<SketchInfo>& sketches, int start_index, int sketch_func_id, int threads, bool no_dense, int** &denseArr, int denseSpan, uint64_t* &aniArr, double max_distance){
+  validateMstCutoff(max_distance);
   int N = sketches.size();
   denseArr = nullptr;
   aniArr = nullptr;
@@ -869,7 +879,7 @@ vector<EdgeInfo> modifyMST(vector<SketchInfo>& sketches, int start_index, int sk
         }
 
         EdgeInfo tmpE{i, j, tmpDist};
-        mstArr[thread_id].push_back(tmpE);
+        if (max_distance == 1.0 || tmpDist <= max_distance) mstArr[thread_id].push_back(tmpE);
       }
     }
     if(thread_id == 0){
@@ -936,7 +946,7 @@ vector<EdgeInfo> modifyMST(vector<SketchInfo>& sketches, int start_index, int sk
         }
 
         EdgeInfo tmpE{i, j, tmpDist};
-        mstArr[0].push_back(tmpE);
+        if (max_distance == 1.0 || tmpDist <= max_distance) mstArr[0].push_back(tmpE);
       }
     }
     if(mstArr[0].size() != 0){
@@ -1051,12 +1061,14 @@ vector<LinkageRow> get_linkage_from_mst(int N, const vector<EdgeInfo>& mst){
 }
 
 // MinHash version of MST computation using inverted index (similar to compute_kssd_mst)
-vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_index, bool no_dense, bool isContainment, int threads, int** &denseArr, int denseSpan, uint64_t* &aniArr, double threshold, int kmerSize, MinHashInvertedIndex* inverted_index){
+vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_index, bool no_dense, bool isContainment, int threads, int** &denseArr, int denseSpan, uint64_t* &aniArr, double threshold, int kmerSize, MinHashInvertedIndex* inverted_index, double max_distance){
+  validateMstCutoff(max_distance);
   int kmer_size = kmerSize;
   int radio = calr(threshold, kmer_size-1);
   
   // Precompute constants for distance calculation
   const double inv_kmer_size = 1.0 / kmer_size;
+  const MstCountBound count_bound(max_distance, kmer_size, isContainment);
   
   // Use memory index if available
   const phmap::flat_hash_map<uint64_t, vector<uint32_t>>* hash_map_ptr = nullptr;
@@ -1250,6 +1262,7 @@ vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_ind
           continue;
         }
     
+        if (no_dense && !count_bound.mayPass(common, size0, size1)) continue;
         if(!isContainment){
           int denom = size0 + size1 - common;
           double jaccard;
@@ -1293,7 +1306,8 @@ vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_ind
           threadsANI[thread_id][ANI]++;
         }
     
-        mstArr[thread_id].push_back(EdgeInfo{i, j, tmpDist});
+        if (max_distance == 1.0 || tmpDist <= max_distance)
+          mstArr[thread_id].push_back(EdgeInfo{i, j, tmpDist});
       }
     }    
     if(thread_id == 0){
@@ -1413,6 +1427,7 @@ vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_ind
           continue;
         }
       
+        if (no_dense && !count_bound.mayPass(common, size0, size1)) continue;
         if(!isContainment){
           int denom = size0 + size1 - common;
           double jaccard;
@@ -1452,7 +1467,8 @@ vector<EdgeInfo> compute_minhash_mst(vector<SketchInfo>& sketches, int start_ind
           aniArr[ANI]++;
         }
       
-        mstArr[0].push_back(EdgeInfo{i, j, tmpDist});
+        if (max_distance == 1.0 || tmpDist <= max_distance)
+          mstArr[0].push_back(EdgeInfo{i, j, tmpDist});
       }
       
     }

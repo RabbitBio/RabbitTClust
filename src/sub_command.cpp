@@ -11,6 +11,11 @@
 #include <limits>
 #include <algorithm>
 #include <memory>
+#include "bindash_greedy.h"
+#include "mst_search.h"
+#include "bindash_mst.h"
+#include "bindash_index.h"
+#include "setsketch_clustering.h"
 #include <unordered_set>
 #include <sys/stat.h>  // For stat()
 #include <omp.h>  // For OpenMP functions
@@ -1367,7 +1372,10 @@ void mst_repdb_stats(string db_path) {
 // End MST RepDB workflow
 // =====================================================================
 
-void append_clust_mst_fast(string folder_path, string input_file, string output_file, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool no_dense, bool sketch_by_file, bool isContainment, int min_len, bool no_save, double threshold, int threads, bool save_rep_index){
+void append_clust_mst_fast(string folder_path, string input_file, string output_file, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool no_dense, bool sketch_by_file, bool isContainment, int min_len, bool no_save, double threshold, int threads, bool save_rep_index, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || !no_save || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix);
+#endif
 	bool isSave = !no_save;
 
 	// --- Fast path: --save-rep state exists, use inverted-index append. ---
@@ -1531,7 +1539,7 @@ void append_clust_mst_fast(string folder_path, string input_file, string output_
 	int ** dense_arr;
 	int dense_span = DENSE_SPAN;
 	uint64_t* ani_arr;
-	vector<EdgeInfo> append_mst = compute_kssd_mst(final_sketches, append_info, new_folder_path, pre_sketch_size, no_dense, isContainment, threads, dense_arr, dense_span, ani_arr, threshold, &inverted_index);
+	vector<EdgeInfo> append_mst = compute_kssd_mst(final_sketches, append_info, new_folder_path, pre_sketch_size, no_dense, isContainment, threads, dense_arr, dense_span, ani_arr, threshold, &inverted_index, mst_cutoff);
 	vector<EdgeInfo> final_graph;
 	final_graph.insert(final_graph.end(), pre_mst.begin(), pre_mst.end());
 	final_graph.insert(final_graph.end(), append_mst.begin(), append_mst.end());
@@ -1613,7 +1621,10 @@ void append_clust_mst_fast(string folder_path, string input_file, string output_
 
 }
 
-void append_clust_mst(string folder_path, string input_file, string output_file, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool no_dense, bool sketch_by_file, int min_len, bool no_save, double threshold, int threads, bool save_rep_index){
+void append_clust_mst(string folder_path, string input_file, string output_file, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool no_dense, bool sketch_by_file, int min_len, bool no_save, double threshold, int threads, bool save_rep_index, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || !no_save || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix);
+#endif
 	// --- Fast path: --save-rep state exists, use inverted-index append. ---
 	{
 		string state_path = folder_path + "/mst_cluster_state.bin";
@@ -1755,13 +1766,13 @@ void append_clust_mst(string folder_path, string input_file, string output_file,
 			cerr << "-----MinHash inverted index built: " << inverted_index.hash_map.size() << " unique hashes" << endl;
 		}
 
-		append_mst = compute_minhash_mst(final_sketches, pre_sketch_size, no_dense, is_containment, threads, dense_arr, dense_span, ani_arr, threshold, kmer_size, &inverted_index);
+		append_mst = compute_minhash_mst(final_sketches, pre_sketch_size, no_dense, is_containment, threads, dense_arr, dense_span, ani_arr, threshold, kmer_size, &inverted_index, mst_cutoff);
 
 		if(!no_save){
 			inverted_index.save_to_file(new_folder_path);
 		}
 	} else {
-		append_mst = modifyMST(final_sketches, pre_sketch_size, sketch_func_id_0, threads, no_dense, dense_arr, dense_span, ani_arr);
+		append_mst = modifyMST(final_sketches, pre_sketch_size, sketch_func_id_0, threads, no_dense, dense_arr, dense_span, ani_arr, mst_cutoff);
 	}
 	vector<EdgeInfo> final_graph;
 	final_graph.insert(final_graph.end(), pre_mst.begin(), pre_mst.end());
@@ -2015,7 +2026,7 @@ void clust_from_mst(string folder_path, string outputFile, bool is_newick_tree, 
 }
 #endif
 
-void clust_from_genome_fast(const string inputFile, string outputFile, string folder_path, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool no_dense, bool sketchByFile, bool isContainment, const int kmerSize, const double threshold, const int drlevel, const int minLen, bool noSave, int threads, double dedup_dist, int reps_per_cluster, bool save_rep_index){
+void clust_from_genome_fast(const string inputFile, string outputFile, string folder_path, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool no_dense, bool sketchByFile, bool isContainment, const int kmerSize, const double threshold, const int drlevel, const int minLen, bool noSave, int threads, double dedup_dist, int reps_per_cluster, bool save_rep_index, bool full_mst){
 	bool isSave = !noSave;
 	vector<KssdSketchInfo> sketches;
 	KssdParameters info;
@@ -2031,11 +2042,14 @@ void clust_from_genome_fast(const string inputFile, string outputFile, string fo
 #else
 #endif
 	// Pass memory index to compute_kssd_clusters, which will pass it to compute_kssd_mst
-	compute_kssd_clusters(sketches, info, sketchByFile, no_dense, isContainment, folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, threshold, isSave, threads, dedup_dist, reps_per_cluster, save_rep_index, &inverted_index);
+	compute_kssd_clusters(sketches, info, sketchByFile, no_dense, isContainment, folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, threshold, isSave, threads, dedup_dist, reps_per_cluster, save_rep_index, &inverted_index, full_mst);
 
 }
 
-void compute_kssd_clusters(vector<KssdSketchInfo>& sketches, const KssdParameters info, bool sketchByFile, bool no_dense, bool isContainment, const string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, double threshold, bool isSave, int threads, double dedup_dist, int reps_per_cluster, bool save_rep_index, KssdInvertedIndex* inverted_index){
+void compute_kssd_clusters(vector<KssdSketchInfo>& sketches, const KssdParameters info, bool sketchByFile, bool no_dense, bool isContainment, const string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, double threshold, bool isSave, int threads, double dedup_dist, int reps_per_cluster, bool save_rep_index, KssdInvertedIndex* inverted_index, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || isSave || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability);
+#endif
 	vector<vector<int>> cluster;
 	double t2 = get_sec();
 
@@ -2074,7 +2088,7 @@ void compute_kssd_clusters(vector<KssdSketchInfo>& sketches, const KssdParameter
 	uint64_t* aniArr; //= new uint64_t[101];
 	int denseSpan = DENSE_SPAN;
 	// Use memory inverted index if available, otherwise load from file
-	vector<EdgeInfo> mst = compute_kssd_mst(sketches, info, folder_path, 0, no_dense, isContainment, threads, denseArr, denseSpan, aniArr, threshold, inverted_index);
+	vector<EdgeInfo> mst = compute_kssd_mst(sketches, info, folder_path, 0, no_dense, isContainment, threads, denseArr, denseSpan, aniArr, threshold, inverted_index, mst_cutoff);
 	double t3 = get_sec();
 #ifdef Timer
 	cerr << "========time of generateMST is: " << t3 - t2 << "========" << endl;
@@ -2384,7 +2398,7 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		cerr << "-----buildDB: finished building KSSD DB at: " << folder_path << endl;
 	}
 
-	void clust_from_genomes(string inputFile, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool sketchByFile, bool no_dense, int kmerSize, int sketchSize, double threshold, string sketchFunc, bool isContainment, int containCompress, int minLen, string folder_path, bool noSave, int threads, bool use_inverted_index, bool save_rep_index){
+	void clust_from_genomes(string inputFile, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool sketchByFile, bool no_dense, int kmerSize, int sketchSize, double threshold, string sketchFunc, bool isContainment, int containCompress, int minLen, string folder_path, bool noSave, int threads, bool use_inverted_index, bool save_rep_index, bool full_mst){
 		bool isSave = !noSave;
 		vector<SketchInfo> sketches;
 		const int sketch_func_id = sketchFunctionId(sketchFunc);
@@ -2403,9 +2417,44 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 			minhash_index.reset(new MinHashInvertedIndex());
 		MinHashInvertedIndex* idx_ptr = minhash_index.get();
 
-		compute_sketches(sketches, inputFile, folder_path, sketchByFile, minLen, kmerSize, sketchSize, sketchFunc, isContainment, containCompress, isSave, threads, idx_ptr);
+		unique_ptr<rabbit_bindash::Builder> bindash_builder;
+		unique_ptr<rabbit_setsketch::Builder> setsketch_builder;
+		if (sketch_func_id == SKETCH_BINDASH && use_inverted_index && no_dense) {
+			const uint32_t bins = ((uint64_t(std::max(sketchSize, 64)) + 63) / 64) * 64;
+			bindash_builder.reset(new rabbit_bindash::Builder(bins, threads));
+			cerr << "-----BinDash fused sketch/index collection enabled" << endl;
+		}
+		if (sketch_func_id == SKETCH_SETSKETCH && use_inverted_index && no_dense) {
+			int np = 10;
+			while (np < 16 && (1ULL << np) < uint64_t(std::max(sketchSize, 1024))) ++np;
+			setsketch_builder.reset(new rabbit_setsketch::Builder(np, threads));
+			cerr << "-----SetSketch fused sketch/index collection enabled" << endl;
+		}
+		compute_sketches(sketches, inputFile, folder_path, sketchByFile, minLen, kmerSize, sketchSize, sketchFunc, isContainment, containCompress, isSave, threads, idx_ptr, bindash_builder.get(), setsketch_builder.get());
+		unique_ptr<rabbit_bindash::Prepared> bindash_prepared;
+		unique_ptr<rabbit_setsketch::Prepared> setsketch_prepared;
+		if (bindash_builder) {
+			bindash_prepared = bindash_builder->finish(sketches, threads);
+			bindash_builder.reset();
+		}
+		if (setsketch_builder) {
+			setsketch_prepared = setsketch_builder->finish(sketches, threads);
+			setsketch_builder.reset();
+		}
+		if (sketch_func_id == SKETCH_BINDASH && !sketches.empty()) {
+			const auto& actual = *sketches.front().binDash;
+			cerr << "-----BinDash parameters: bins=" << actual.getNumBins()
+			     << " bits=" << actual.getBbits() << " k=" << actual.getKmerSize()
+			     << " seed=" << actual.getSeed() << endl;
+		}
+		if (sketch_func_id == SKETCH_SETSKETCH && !sketches.empty()) {
+			const auto& actual = *sketches.front().setSketch;
+			cerr << "-----SetSketch parameters: np=" << actual.getPrecision()
+			     << " registers=" << actual.getM() << " k=" << actual.getKmerSize()
+			     << " seed=" << actual.getSeed() << endl;
+		}
 
-		compute_clusters(sketches, sketchByFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, folder_path, sketch_func_id, threshold, isSave, threads, use_inverted_index, save_rep_index, idx_ptr);
+		compute_clusters(sketches, sketchByFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, folder_path, sketch_func_id, threshold, isSave, threads, use_inverted_index, save_rep_index, idx_ptr, bindash_prepared.get(), setsketch_prepared.get(), full_mst);
 	}
 
 	bool tune_kssd_parameters(bool sketchByFile, bool isSetKmer, string inputFile, int threads, int minLen, bool& isContainment, int& kmerSize, double& threshold, int &drlevel){
@@ -2560,7 +2609,10 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		return true;
 	}
 
-	void clust_from_sketch_fast(string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool no_dense, bool isContainment, double threshold, int threads, double dedup_dist, int reps_per_cluster, bool use_inverted_index, bool save_rep_index){
+	void clust_from_sketch_fast(string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool no_dense, bool isContainment, double threshold, int threads, double dedup_dist, int reps_per_cluster, bool use_inverted_index, bool save_rep_index, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold);
+#endif
 		vector<KssdSketchInfo> sketches;
 		vector<vector<int>> cluster;
 		bool sketchByFile;
@@ -2614,7 +2666,7 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		uint64_t* aniArr; //= new uint64_t[101];
 		int denseSpan = DENSE_SPAN;
 		//vector<EdgeInfo> mst = modifyMST(sketches, 0, sketch_func_id, threads, denseArr, denseSpan, aniArr);
-		vector<EdgeInfo> mst = compute_kssd_mst(sketches, info, folder_path, 0, no_dense, isContainment, threads, denseArr, denseSpan, aniArr, threshold);
+		vector<EdgeInfo> mst = compute_kssd_mst(sketches, info, folder_path, 0, no_dense, isContainment, threads, denseArr, denseSpan, aniArr, threshold, nullptr, mst_cutoff);
 		double time2 = get_sec();
 #ifdef Timer
 		cerr << "========time of generateMST is: " << time2 - time1 << "========" << endl;
@@ -2738,7 +2790,10 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 #endif
 }
 
-	void clust_from_sketches(string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_auto_threshold, bool is_stability, bool no_dense, double threshold, int threads, bool use_inverted_index, bool save_rep_index){
+	void clust_from_sketches(string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_auto_threshold, bool is_stability, bool no_dense, double threshold, int threads, bool use_inverted_index, bool save_rep_index, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_auto_threshold || is_stability);
+#endif
 		vector<SketchInfo> sketches;
 		vector<vector<int>> cluster;
 		int sketch_func_id;
@@ -2760,7 +2815,9 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		cerr << "========time of load genome Infos and sketch Infos is: " << time1 - time0 << endl;
 #endif
 		// Use inverted index optimization for MinHash if requested
-		if (sketch_func_id == 0 && use_inverted_index) {
+		if (sketch_func_id == SKETCH_BINDASH && use_inverted_index) {
+			cluster = bindashGreedyCluster(sketches, threshold, threads);
+		} else if (sketch_func_id == 0 && use_inverted_index) {
 			// Get actual kmer_size from first sketch
 			int kmer_size = sketches[0].minHash->getKmerSize();
 			int sketch_size = sketches[0].minHash->getSketchSize();
@@ -2802,7 +2859,10 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		
 		// Use inverted index optimization for MinHash MST
 		vector<EdgeInfo> mst;
-		if(sketch_func_id == 0 && sketches.size() > 0 && sketches[0].minHash != nullptr) {
+		if(sketch_func_id == SKETCH_BINDASH && use_inverted_index && no_dense) {
+			denseArr = nullptr; aniArr = nullptr;
+			mst = compute_bindash_mst(sketches, threads, nullptr, mst_cutoff);
+		} else if(sketch_func_id == 0 && sketches.size() > 0 && sketches[0].minHash != nullptr) {
 			// Read kmerSize from sketch parameters file (more reliable than from sketch object)
 			int kmer_size_from_file = 21;  // Default for MinHash
 			int sketch_func_id_check, contain_compress, sketch_size, half_k, half_subk, drlevel;
@@ -2855,10 +2915,14 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 			}
 
 			// Use compute_minhash_mst with inverted index
-			mst = compute_minhash_mst(sketches, 0, no_dense, is_containment, threads, denseArr, denseSpan, aniArr, threshold, kmer_size, &inverted_index);
+			mst = compute_minhash_mst(sketches, 0, no_dense, is_containment, threads, denseArr, denseSpan, aniArr, threshold, kmer_size, &inverted_index, mst_cutoff);
 		} else {
-			// Fallback to traditional modifyMST for non-MinHash or when MinHash is not available
-			mst = modifyMST(sketches, 0, sketch_func_id, threads, no_dense, denseArr, denseSpan, aniArr);
+			// Density/ANI statistics cover all distances. Preserve their original
+			// exact computation rather than reporting a threshold-pruned estimate.
+			if (sketch_func_id == SKETCH_BINDASH && use_inverted_index && !no_dense)
+				cerr << "-----BinDash --dense: using direct all-pairs MST and exact density/ANI statistics" << endl;
+			// Fallback to traditional modifyMST for non-indexed sketches/modes.
+			mst = modifyMST(sketches, 0, sketch_func_id, threads, no_dense, denseArr, denseSpan, aniArr, mst_cutoff);
 		}
 		double time2 = get_sec();
 #ifdef Timer
@@ -2952,16 +3016,16 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 #endif
 	}
 
-	void compute_sketches(vector<SketchInfo>& sketches, string inputFile, string& folder_path, bool sketchByFile, int minLen, int kmerSize, int sketchSize, string sketchFunc, bool isContainment, int containCompress,  bool isSave, int threads, MinHashInvertedIndex* inverted_index){
+	void compute_sketches(vector<SketchInfo>& sketches, string inputFile, string& folder_path, bool sketchByFile, int minLen, int kmerSize, int sketchSize, string sketchFunc, bool isContainment, int containCompress,  bool isSave, int threads, MinHashInvertedIndex* inverted_index, rabbit_bindash::Builder* bindash_builder, rabbit_setsketch::Builder* setsketch_builder){
 		double t0 = get_sec();
 		if(sketchByFile){
-			if(!sketchFiles(inputFile, minLen, kmerSize, sketchSize, sketchFunc, isContainment, containCompress, sketches, threads, inverted_index)){
+			if(!sketchFiles(inputFile, minLen, kmerSize, sketchSize, sketchFunc, isContainment, containCompress, sketches, threads, inverted_index, bindash_builder, setsketch_builder)){
 				cerr << "ERROR: generate_sketches(), cannot finish the sketch generation by genome files" << endl;
 				exit(1);
 			}
 		}//end sketch by sequence
 		else{
-			if(!sketchSequences(inputFile, kmerSize, sketchSize, minLen, sketchFunc, isContainment, containCompress, sketches, threads, inverted_index)){
+			if(!sketchSequences(inputFile, kmerSize, sketchSize, minLen, sketchFunc, isContainment, containCompress, sketches, threads, inverted_index, bindash_builder, setsketch_builder)){
 				cerr << "ERROR: generate_sketches(), cannot finish the sketch generation by genome sequences" << endl;
 				exit(1);
 			}
@@ -2993,13 +3057,20 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		}
 	}
 
-	void compute_clusters(vector<SketchInfo>& sketches, bool sketchByFile, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool no_dense, string folder_path, int sketch_func_id, double threshold, bool isSave, int threads, bool use_inverted_index, bool save_rep_index, MinHashInvertedIndex* inverted_index){
+	void compute_clusters(vector<SketchInfo>& sketches, bool sketchByFile, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool no_dense, string folder_path, int sketch_func_id, double threshold, bool isSave, int threads, bool use_inverted_index, bool save_rep_index, MinHashInvertedIndex* inverted_index, const rabbit_bindash::Prepared* bindash_prepared, const rabbit_setsketch::Prepared* setsketch_prepared, bool full_mst){
+#ifndef GREEDY_CLUST
+	const double mst_cutoff = selectMstCutoff(threshold, full_mst || isSave || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability);
+#endif
 		vector<vector<int>> cluster;
 		double t2 = get_sec();
 #ifdef GREEDY_CLUST
 		//======clust-greedy====================================================================
-		// Use inverted index optimization for MinHash if requested
-		if (sketch_func_id == 0 && use_inverted_index) {
+		// BinDash keys include both bin position and signature value.
+		if (sketch_func_id == SKETCH_BINDASH && use_inverted_index) {
+			cluster = bindashGreedyCluster(sketches, threshold, threads, bindash_prepared);
+		} else if (sketch_func_id == SKETCH_SETSKETCH && use_inverted_index) {
+			cluster = setsketchGreedyCluster(sketches, threshold, threads, setsketch_prepared);
+		} else if (sketch_func_id == 0 && use_inverted_index) {
 			// Get kmer_size from first sketch
 			int kmer_size = sketches[0].minHash->getKmerSize();
 			int sketch_size = sketches[0].minHash->getSketchSize();
@@ -3032,9 +3103,16 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		uint64_t* aniArr; //= new uint64_t[101];
 		int denseSpan = DENSE_SPAN;
 		
-		// Use inverted index optimization for MinHash MST
+		// Fixed-threshold runs need only a forest. Persistence/tree/statistics
+		// modes keep the existing unrestricted path through mst_cutoff == 1.
 		vector<EdgeInfo> mst;
-		if(sketch_func_id == 0 && sketches.size() > 0 && sketches[0].minHash != nullptr) {
+		if(sketch_func_id == SKETCH_BINDASH && use_inverted_index && no_dense) {
+			denseArr = nullptr; aniArr = nullptr;
+			mst = compute_bindash_mst(sketches, threads, bindash_prepared, mst_cutoff);
+		} else if(sketch_func_id == SKETCH_SETSKETCH && use_inverted_index && no_dense) {
+			denseArr = nullptr; aniArr = nullptr;
+			mst = compute_setsketch_mst(sketches, threads, setsketch_prepared, mst_cutoff);
+		} else if(sketch_func_id == 0 && sketches.size() > 0 && sketches[0].minHash != nullptr) {
 			MinHashInvertedIndex local_index;
 			MinHashInvertedIndex* idx_ptr = inverted_index;
 
@@ -3081,14 +3159,18 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 			const int kmer_size = sketches[0].minHash->getKmerSize();
 			const bool is_containment = sketches[0].isContainment;
 			
-			mst = compute_minhash_mst(sketches, 0, no_dense, is_containment, threads, denseArr, denseSpan, aniArr, threshold, kmer_size, idx_ptr);
+			mst = compute_minhash_mst(sketches, 0, no_dense, is_containment, threads, denseArr, denseSpan, aniArr, threshold, kmer_size, idx_ptr, mst_cutoff);
 			
 			if(isSave){
 				idx_ptr->save_to_file(folder_path);
 			}
 		} else {
-			// Fallback to traditional modifyMST for non-MinHash or when MinHash is not available
-			mst = modifyMST(sketches, 0, sketch_func_id, threads, no_dense, denseArr, denseSpan, aniArr);
+			if (sketch_func_id == SKETCH_BINDASH && use_inverted_index && !no_dense)
+				cerr << "-----BinDash --dense: using direct all-pairs MST and exact density/ANI statistics" << endl;
+			if (sketch_func_id == SKETCH_SETSKETCH && use_inverted_index && !no_dense)
+				cerr << "-----SetSketch --dense: using direct all-pairs MST and exact density/ANI statistics" << endl;
+			// Density/ANI statistics retain their exact all-pairs implementation.
+			mst = modifyMST(sketches, 0, sketch_func_id, threads, no_dense, denseArr, denseSpan, aniArr, mst_cutoff);
 		}
 		double t3 = get_sec();
 #ifdef Timer

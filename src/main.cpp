@@ -18,6 +18,7 @@
  */
 #include <iostream>
 #include "SketchInfo.h"
+#include "numa_locality.h"
 #include "Sketch.h"// need to add the include path in Makefile.
 #include <zlib.h>
 #include "MST.h"
@@ -81,6 +82,7 @@ int main(int argc, char * argv[]){
 	double threshold = 0.05;
 	int kmerSize = 19;
 	int sketchSize = 1000;
+	int setsketch_np = 10;
 	int containCompress = 1000;
 	int drlevel = 3;
 	bool mstLoadSketch = false;
@@ -94,6 +96,7 @@ int main(int argc, char * argv[]){
 	bool is_linkage_matrix = false;
 	bool is_auto_threshold = false;
 	bool is_stability = false;
+	bool full_mst = false;
 	bool is_fast = false;
 	bool dense = false;  // --dense: enable density/ANI/noise-removal; default off (saves RAM)
 	double dedup_dist = -1.0;
@@ -102,6 +105,7 @@ int main(int argc, char * argv[]){
 
 	bool noSave = false;
 	bool use_inverted_index = true;  // Default: use inverted index optimization
+	string bindash_numa = "auto";
 
 	string repdb_path;
 	bool repdb_build_flag = false;
@@ -115,7 +119,10 @@ int main(int argc, char * argv[]){
 
 	auto option_containment = app.add_option("-c, --containment", containCompress, "use AAF distance with containment coefficient, set the containCompress, the sketch size is in proportion with 1/containCompress");
 	auto option_kmer_size = app.add_option("-k, --kmer-size", kmerSize, "set the kmer size");
-	auto option_sketch_size = app.add_option("-s, --sketch-size", sketchSize, "set the sketch size for Jaccard Index and Mash distance, default 1000");
+	auto option_sketch_size = app.add_option("-s, --sketch-size", sketchSize, "set the sketch size for Jaccard Index and Mash distance, default 1000 (BinDash: 1024 bins; SetSketch: 1024 registers, see --np)");
+	auto option_setsketch_np = app.add_option("--np", setsketch_np,
+		"SetSketch register precision: 2^np registers (default 10, range 10..16)");
+	option_setsketch_np->excludes(option_sketch_size);
 
 	auto flag_input_list = app.add_flag("-l, --list", sketchByFile, "input is genome list, one genome per line");
 	auto flag_no_save = app.add_flag("-e, --no-save", noSave, "not save the intermediate files, such as sketches or MST");
@@ -129,7 +136,11 @@ int main(int argc, char * argv[]){
 		"--sketch", sketchFunc,
 		"sketch algorithm: minhash, kssd, fastkmv, probminhash, bindash, hll, or setsketch (default: minhash)");
 	auto flag_is_fast = app.add_flag("--fast", is_fast, "deprecated alias for --sketch kssd");
-	auto flag_inverted_index = app.add_flag("--inverted-index", use_inverted_index, "use inverted index optimization for greedy clustering (MinHash only)");
+	auto flag_inverted_index = app.add_flag("--inverted-index,!--no-inverted-index", use_inverted_index,
+		"use inverted index for MinHash Greedy and BinDash/SetSketch Greedy/MST (default on; --dense uses direct statistics for BinDash/SetSketch)");
+	app.add_option("--bindash-numa", bindash_numa,
+		"BinDash node-local replicas: auto (default: MST automatic, Greedy shared), on, off; respects CPU/memory masks and resource budget")
+		->check(CLI::IsMember({"auto", "on", "off"}));
 #if defined(GREEDY_CLUST) || (!defined(LEIDEN_CLUST) && !defined(DBSCAN_CLUST))
 	auto flag_dense = app.add_flag("--dense", dense, "enable density maps, ANI histogram, and MST noise-removal pass (high memory; default: off)");
 #endif
@@ -201,6 +212,7 @@ int main(int argc, char * argv[]){
 	auto option_drlevel = app.add_option("--drlevel", drlevel, "set the dimension-reduction level for KSSD sketches in [0, 3] (default: 3, sampling: 1/4096)");
 #elif !defined(GREEDY_CLUST)
 	auto option_premsted = app.add_option("--premsted", folder_path, "clustering by the pre-generated mst files rather than genomes for clust-mst");
+	app.add_flag("--full-mst", full_mst, "disable threshold-forest pruning (also automatic for saved MSTs, tree export, density and threshold analysis)");
 	auto flag_newick_tree = app.add_flag("--newick-tree", is_newick_tree, "output the newick tree format file for clust-mst");
 	auto flag_phylip_tree = app.add_flag("--phylip-tree", is_phylip_tree, "output a PHYLIP-compatible tree file: tree count followed by the Newick-formatted MST");
 	auto flag_nexus_tree = app.add_flag("--nexus-tree", is_nexus_tree, "output the NEXUS tree format file for clust-mst");
@@ -255,6 +267,18 @@ int main(int argc, char * argv[]){
 	option_append->excludes(option_input);
 
 	CLI11_PARSE(app, argc, argv);
+	rabbit_numa::setMode(bindash_numa == "off" ? rabbit_numa::Mode::Off :
+		bindash_numa == "on" ? rabbit_numa::Mode::On : rabbit_numa::Mode::Auto);
+#ifdef GREEDY_CLUST
+	// Snapshot copy/update overhead outweighed its faster queries in the full
+	// 233-list ablation. Keep the exact optional implementation, not a slower
+	// automatic default. "on" still discovers arbitrary permitted NUMA nodes.
+	if (bindash_numa == "auto") rabbit_numa::setMode(rabbit_numa::Mode::Off);
+#endif
+	// Preserve unrestricted searches even through legacy entry points that do
+	// not individually receive every tree/analysis flag.
+	full_mst = full_mst || is_newick_tree || is_phylip_tree || is_nexus_tree ||
+		is_linkage_matrix || is_auto_threshold || is_stability;
 
 	string canonical_sketch = canonicalSketchName(sketchFunc);
 	if(canonical_sketch.empty()){
@@ -273,6 +297,26 @@ int main(int argc, char * argv[]){
 	}
 	sketchFunc = canonical_sketch;
 	const int selected_sketch_id = sketchFunctionId(sketchFunc);
+	if (*option_setsketch_np && selected_sketch_id != SKETCH_SETSKETCH) {
+		cerr << "ERROR: --np requires --sketch setsketch" << endl;
+		return 1;
+	}
+	if (selected_sketch_id == SKETCH_SETSKETCH) {
+		if (setsketch_np < 10 || setsketch_np > 16 || (*option_sketch_size && sketchSize > 65536)) {
+			cerr << "ERROR: SetSketch --np must be in [10, 16] and -s must not exceed 65536" << endl;
+			return 1;
+		}
+		if (!*option_sketch_size) sketchSize = 1 << setsketch_np;
+	}
+	// BinDash uses groups of 64 bins; make its existing effective default
+	// (1000 rounded up to 1024) explicit without changing other estimators.
+	if (selected_sketch_id == SKETCH_BINDASH && !*option_sketch_size)
+		sketchSize = 1024;
+	if ((selected_sketch_id == SKETCH_BINDASH || selected_sketch_id == SKETCH_SETSKETCH) &&
+	    (!std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0)) {
+		cerr << "ERROR: " << sketchFunc << " distance threshold must be finite and in [0, 1]" << endl;
+		return 1;
+	}
 	is_fast = (selected_sketch_id == SKETCH_KSSD);
 	cerr << "-----use sketch algorithm: " << sketchFunc << endl;
 	if(is_fast && (drlevel < 0 || drlevel > 3)){
@@ -415,7 +459,7 @@ int main(int argc, char * argv[]){
 	}
 
  if (is_fast && *option_presketched && !*option_append) {
-    clust_from_sketch_fast(folder_path, outputFile, false, false, false, false, is_auto_threshold, no_dense, isContainment, threshold, threads, dedup_dist, reps_per_cluster, use_inverted_index, save_rep_index);
+    clust_from_sketch_fast(folder_path, outputFile, false, false, false, false, is_auto_threshold, no_dense, isContainment, threshold, threads, dedup_dist, reps_per_cluster, use_inverted_index, save_rep_index, full_mst);
     return 0;
 } 
 
@@ -670,7 +714,7 @@ int main(int argc, char * argv[]){
 			return 0;
 		}
 		if(*option_presketched && !*option_append){
-			clust_from_sketch_fast(folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, no_dense, isContainment, threshold, threads, dedup_dist, reps_per_cluster, use_inverted_index, save_rep_index);
+			clust_from_sketch_fast(folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, no_dense, isContainment, threshold, threads, dedup_dist, reps_per_cluster, use_inverted_index, save_rep_index, full_mst);
 			return 0;
 		}
 		if(*option_append && !*option_premsted && !*option_presketched){
@@ -678,13 +722,13 @@ int main(int argc, char * argv[]){
 			return 1;
 		}
 		if(*option_append && (*option_presketched || *option_premsted)){
-			append_clust_mst_fast(folder_path, inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, no_dense, sketchByFile, isContainment, minLen, noSave, threshold, threads, save_rep_index);
+			append_clust_mst_fast(folder_path, inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, no_dense, sketchByFile, isContainment, minLen, noSave, threshold, threads, save_rep_index, full_mst);
 			return 0;
 		}
 		if(!tune_kssd_parameters(sketchByFile, isSetKmer, inputFile, threads, minLen, isContainment, kmerSize, threshold, drlevel)){
 			return 1;
 		}
-		clust_from_genome_fast(inputFile, outputFile, folder_path, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, sketchByFile, isContainment, kmerSize, threshold, drlevel, minLen, noSave, threads, dedup_dist, reps_per_cluster, save_rep_index);
+		clust_from_genome_fast(inputFile, outputFile, folder_path, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, sketchByFile, isContainment, kmerSize, threshold, drlevel, minLen, noSave, threads, dedup_dist, reps_per_cluster, save_rep_index, full_mst);
 		return 0;
 	}
 
@@ -697,14 +741,14 @@ int main(int argc, char * argv[]){
 		return 1;
 	}
 	if(*option_append && (*option_premsted || *option_presketched)){
-		append_clust_mst(folder_path, inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, no_dense, sketchByFile, minLen, noSave, threshold, threads, save_rep_index);
+		append_clust_mst(folder_path, inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, no_dense, sketchByFile, minLen, noSave, threshold, threads, save_rep_index, full_mst);
 		return 0;
 	}
 //======clust-mst=========================================================================
 #endif
 	
 	if(*option_presketched && !*option_append){
-		clust_from_sketches(folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_auto_threshold, is_stability, no_dense, threshold, threads, use_inverted_index, save_rep_index);
+		clust_from_sketches(folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_auto_threshold, is_stability, no_dense, threshold, threads, use_inverted_index, save_rep_index, full_mst);
 		return 0;
 	}
 
@@ -713,12 +757,12 @@ int main(int argc, char * argv[]){
 	}
   if(is_fast){
   
-    clust_from_genome_fast(inputFile, outputFile, folder_path, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, sketchByFile, isContainment, kmerSize, threshold, drlevel, minLen, noSave, threads, dedup_dist, reps_per_cluster, save_rep_index);
+    clust_from_genome_fast(inputFile, outputFile, folder_path, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense, sketchByFile, isContainment, kmerSize, threshold, drlevel, minLen, noSave, threads, dedup_dist, reps_per_cluster, save_rep_index, full_mst);
     return 0;
 
   }
 	
-	clust_from_genomes(inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, sketchByFile, no_dense, kmerSize, sketchSize, threshold,sketchFunc, isContainment, containCompress, minLen, folder_path, noSave, threads, use_inverted_index, save_rep_index);
+	clust_from_genomes(inputFile, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, sketchByFile, no_dense, kmerSize, sketchSize, threshold,sketchFunc, isContainment, containCompress, minLen, folder_path, noSave, threads, use_inverted_index, save_rep_index, full_mst);
 
 	return 0;
 }//end main
