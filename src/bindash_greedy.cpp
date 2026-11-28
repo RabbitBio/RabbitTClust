@@ -261,12 +261,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
     if (data.size() != sketches.size())
         throw std::invalid_argument("Prepared BinDash Greedy input size differs");
     if (prepared) {
-        for (size_t id = 0; id < sketches.size(); ++id) {
-            if (sketches[id].binDash != &data.sketch(static_cast<uint32_t>(id)))
-                throw std::invalid_argument("Prepared BinDash Greedy input order differs");
-            if (sketches[id].kmerSize != data.k || sketches[id].isContainment)
-                throw std::invalid_argument("Prepared BinDash Greedy input metadata differs");
-        }
+        data.validateInput(sketches);
         if (prepared->index.postings() != data.size() * data.bins)
             throw std::invalid_argument("Prepared BinDash Greedy index is incomplete");
         if (data.size()) data.row(0); // Validate cached-row availability before OpenMP.

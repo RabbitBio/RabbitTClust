@@ -21,12 +21,15 @@ class Data {
 public:
     uint32_t bins = 0, bits = 16;
     int k = 19;
+    uint64_t seed = 42;
     explicit Data(const std::vector<SketchInfo>& sketches, int threads = 1,
                   bool cache_values = true);
-    size_t size() const { return sketches_.size(); }
+    size_t size() const { return original_ids_.size(); }
     const uint16_t* row(uint32_t id) const;
     void decode(uint32_t id, uint16_t* destination) const;
-    const Sketch::BinDash& sketch(uint32_t id) const { return *sketches_.at(id); }
+    const uint64_t* signatures(uint32_t id) const;
+    size_t packedWords() const { return size_t(bins / 64) * bits; }
+    void validateInput(const std::vector<SketchInfo>& input) const;
     uint32_t common(uint32_t a, uint32_t b) const;
     // Exact count, or UINT32_MAX only when remaining bins cannot reach limit.
     uint32_t commonBounded(uint32_t a, uint32_t b, double limit) const;
@@ -39,11 +42,13 @@ public:
     Data(const Data& source, int node);
 private:
     friend class Builder;
-    std::vector<const Sketch::BinDash*> sketches_;
+    friend struct Prepared;
+    Data(const std::vector<SketchInfo>& input, uint32_t bins, int k, uint64_t seed);
+    void initializeDistances();
+    std::vector<int> original_ids_;
     rabbit_numa::Vector<uint16_t> values_;
     rabbit_numa::Vector<uint64_t> packed_;
     std::vector<double> distances_;
-    const uint64_t* signatures(uint32_t id) const;
 };
 
 struct Posting {
@@ -100,8 +105,8 @@ struct Prepared {
     std::shared_ptr<const NumaReplicas> numa;
 private:
     friend class Builder;
-    Prepared(const std::vector<SketchInfo>& sketches, int threads)
-        : data(sketches, threads, false), index() {}
+    Prepared(const std::vector<SketchInfo>& sketches, uint32_t bins, int k, uint64_t seed)
+        : data(sketches, bins, k, seed), index() {}
 };
 
 class Builder {
@@ -113,12 +118,20 @@ public:
     // Concurrent calls use independent per-worker shards. original_id must
     // equal SketchInfo::id in finish()'s final sorted input.
     void append(const Sketch::BinDash& sketch, uint32_t original_id);
+    // One reusable construction object per OS worker, not one per genome.
+    // Only the caller's current task may use it; start before reading a genome.
+    Sketch::BinDash& scratch(int k, uint64_t seed = 42);
+    // Consume the scratch directly into posting shards and flat packed rows.
+    // Final SketchInfo records contain metadata only (binDash == nullptr).
+    void finishSketch(Sketch::BinDash& sketch, uint32_t original_id);
     // Call only after all append workers have joined. Each ID occurs once.
     std::unique_ptr<Prepared> finish(const std::vector<SketchInfo>& finalsorted,
                                      int threads);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    void appendImpl(const Sketch::BinDash& sketch, uint32_t original_id,
+                    Sketch::BinDash* consume);
 };
 
 struct Scratch {

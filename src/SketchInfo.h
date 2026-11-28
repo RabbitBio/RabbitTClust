@@ -190,13 +190,13 @@ struct MinHashInvertedIndex{
 	}
 };
 
-bool cmpGenomeSize(SketchInfo s1, SketchInfo s2);
-bool cmpSeqSize(SketchInfo s1, SketchInfo s2);
+bool cmpGenomeSize(const SketchInfo& s1, const SketchInfo& s2);
+bool cmpSeqSize(const SketchInfo& s1, const SketchInfo& s2);
 
 void calSize(bool sketchByFile, string inputFile, int threads, uint64_t minLen, uint64_t &maxSize, uint64_t& minSize, uint64_t& averageSize);
 bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index = nullptr, rabbit_bindash::Builder* bindash_builder = nullptr, rabbit_setsketch::Builder* setsketch_builder = nullptr);
 bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize, string sketchFunc, bool isContainment, int containCompress, vector<SketchInfo>& sketches, int threads, MinHashInvertedIndex* inverted_index = nullptr, rabbit_bindash::Builder* bindash_builder = nullptr, rabbit_setsketch::Builder* setsketch_builder = nullptr);
-bool cmpSketch(SketchInfo s1, SketchInfo s2);
+bool cmpSketch(const SketchInfo& s1, const SketchInfo& s2);
 //bool sketchFileWithKssd(const string inputFile, const uint64_t minLen, const int kmerSize, const int drlevel, vector<KssdSketchInfo>& sketches, int threads);
 bool sketchFileWithKssd(const string inputFile, const uint64_t minLen, int kmerSize, const int drlevel, vector<KssdSketchInfo>& sketches, KssdParameters& info, int threads, KssdInvertedIndex* inverted_index = nullptr);
 bool sketchSequencesWithKssd(const string inputFile, const int minLen, const int kmerSize, const int drlevel, vector<KssdSketchInfo>& sketches, KssdParameters& info, int threads, KssdInvertedIndex* inverted_index = nullptr);

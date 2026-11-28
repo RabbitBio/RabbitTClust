@@ -55,14 +55,35 @@ private:
 
 inline std::vector<EdgeInfo> merge(std::vector<LocalForest>& local,
                                  size_t vertices, std::vector<EdgeInfo> initial = {}) {
-    // Bound the merge buffer as well; do not materialize all worker forests
-    // or all threshold-admissible edges at once.
+    // finish() leaves every local MSF in the same total edge order. Stream
+    // two sorted forests through Kruskal, rather than concatenate and sort
+    // the accumulated forest again for every worker. Only tree edges are
+    // written, so neither all worker edges nor a 2N-edge union is materialized.
+    reduce(initial, vertices);
+    std::vector<EdgeInfo> merged;
     for (auto& part : local) {
-        initial.insert(initial.end(), part.edges.begin(), part.edges.end());
-        reduce(initial, vertices);
+        if (part.edges.empty()) continue;
+        if (initial.empty()) {
+            initial = std::move(part.edges);
+            continue;
+        }
+        merged.clear();
+        merged.reserve(std::min(vertices ? vertices - 1 : 0, initial.size() + part.edges.size()));
+        UnionFind uf(static_cast<int>(vertices));
+        size_t a = 0, b = 0;
+        while (a < initial.size() || b < part.edges.size()) {
+            const bool take_a = b == part.edges.size() ||
+                (a < initial.size() && !edgeLess(part.edges[b], initial[a]));
+            const EdgeInfo edge = take_a ? initial[a++] : part.edges[b++];
+            if (uf.connected(edge.preNode, edge.sufNode)) continue;
+            uf.merge(edge.preNode, edge.sufNode);
+            merged.push_back(edge);
+            if (merged.size() + 1 == vertices) break;
+        }
+        uf.clear();
+        initial.swap(merged);
         std::vector<EdgeInfo>().swap(part.edges);
     }
-    reduce(initial, vertices);
     return initial;
 }
 } // namespace rabbit_mst

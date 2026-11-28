@@ -12,9 +12,9 @@
 #include <omp.h>
 
 namespace {
-uint64_t fingerprint(const std::vector<uint64_t>& packed) {
+uint64_t fingerprint(const uint64_t* packed, size_t words) {
     uint64_t h = 0xcbf29ce484222325ULL;
-    for (uint64_t v : packed) { h ^= v; h *= 0x100000001b3ULL; h ^= h >> 32; }
+    for (size_t i = 0; i < words; ++i) { h ^= packed[i]; h *= 0x100000001b3ULL; h ^= h >> 32; }
     return h;
 }
 struct Worker {
@@ -47,9 +47,7 @@ std::vector<EdgeInfo> compute_bindash_mst(
     std::unique_ptr<rabbit_bindash::Data> owned_data;
     if (!prepared) owned_data.reset(new rabbit_bindash::Data(sketches, threads));
     const auto& data = prepared ? prepared->data : *owned_data;
-    for (uint32_t i = 0; i < n; ++i)
-        if (&data.sketch(i) != sketches[i].binDash || sketches[i].kmerSize != data.k || sketches[i].isContainment)
-            throw std::invalid_argument("Prepared BinDash MST order or metadata changed");
+    if (prepared) data.validateInput(sketches);
     if (n == 1) return {};
 
     // Collapse only identical complete signatures, retaining the earliest ID.
@@ -59,13 +57,13 @@ std::vector<EdgeInfo> compute_bindash_mst(
     std::vector<uint8_t> active(n);
     std::vector<EdgeInfo> zero_edges;
     for (uint32_t id = 0; id < n; ++id) {
-        const auto& packed = data.sketch(id).packedSignatures();
-        const uint64_t h = fingerprint(packed);
+        const auto* packed = data.signatures(id);
+        const uint64_t h = fingerprint(packed, data.packedWords());
         auto found = heads.find(h);
         uint32_t duplicate = UINT32_MAX;
         if (found != heads.end())
             for (uint32_t other = found->second; other != UINT32_MAX; other = next[other])
-                if (packed == data.sketch(other).packedSignatures()) { duplicate = other; break; }
+                if (std::equal(packed, packed + data.packedWords(), data.signatures(other))) { duplicate = other; break; }
         if (duplicate != UINT32_MAX) zero_edges.push_back({int(duplicate), int(id), 0.0});
         else {
             unique.push_back(id); active[id] = 1;
@@ -184,7 +182,10 @@ std::vector<EdgeInfo> compute_bindash_mst(
         accepted += local[t].accepted; reductions += local[t].reductions;
         counted += workers[t]->counted;
     }
+    const auto merge_start = std::chrono::steady_clock::now();
     auto result = rabbit_mst::merge(local, n, std::move(zero_edges));
+    const double merge_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - merge_start).count();
     std::cerr << "-----BinDash single-pass indexed Kruskal: candidate_passes=1 vertices=" << n
               << " unique=" << unique.size() << " cutoff=" << max_distance
               << " posting_visits=" << visits << " native_comparisons=" << comparisons
@@ -192,6 +193,7 @@ std::vector<EdgeInfo> compute_bindash_mst(
               << " numa_bound_workers=" << std::count_if(numa_workers.begin(), numa_workers.end(), [](int n) { return n >= 0; })
               << " counted_queries=" << counted
               << " local_reductions=" << reductions << " forest_edges=" << result.size()
+              << " sorted_merge_seconds=" << merge_seconds
               << " seconds=" << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << "\n";
     return result;
 }

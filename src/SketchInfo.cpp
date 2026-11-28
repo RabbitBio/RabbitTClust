@@ -131,29 +131,29 @@ double sketchDistance(const SketchInfo& lhs, const SketchInfo& rhs, int sketch_f
 	}
 }
 
-bool cmpSketch(SketchInfo s1, SketchInfo s2){
+bool cmpSketch(const SketchInfo& s1, const SketchInfo& s2){
 	return s1.id < s2.id;
 }
-bool cmpGenomeSize(SketchInfo s1, SketchInfo s2){
+bool cmpGenomeSize(const SketchInfo& s1, const SketchInfo& s2){
 	if(s1.totalSeqLength > s2.totalSeqLength)	return true;
 	else if(s1.totalSeqLength == s2.totalSeqLength)	return s1.id < s2.id;
 	else	return false;
 }
 
 
-bool KssdcmpGenomeSize(KssdSketchInfo s1, KssdSketchInfo s2){
+bool KssdcmpGenomeSize(const KssdSketchInfo& s1, const KssdSketchInfo& s2){
 	if(s1.totalSeqLength > s2.totalSeqLength)	return true;
 	else if(s1.totalSeqLength == s2.totalSeqLength)	return s1.id < s2.id;
 	else	return false;
 }
 
-bool KssdcmpSketchSize(KssdSketchInfo s1, KssdSketchInfo s2){
+bool KssdcmpSketchSize(const KssdSketchInfo& s1, const KssdSketchInfo& s2){
 	if(s1.sketchsize > s2.sketchsize)	return true;
 	else if(s1.sketchsize == s2.sketchsize)	return s1.id < s2.id;
 	else	return false;
 }
 
-bool cmpSeqSize(SketchInfo s1, SketchInfo s2){
+bool cmpSeqSize(const SketchInfo& s1, const SketchInfo& s2){
 	if(s1.seqInfo.length > s2.seqInfo.length)	return true;
 	else if(s1.seqInfo.length == s2.seqInfo.length)	return s1.id < s2.id;
 	else return false;
@@ -385,7 +385,14 @@ SketchOutput* sketchBySequence(SketchInput* input){
 	uint64_t frequency_total = 0;
 	if(sketchFunc == "ProbMinHash")
 		frequency_kmers.reserve(static_cast<size_t>(sketchInfo.seqInfo.length / 8 + 1));
-	if(sketchFunc == "MinHash" || sketchFunc == "FastKMV" ||
+	if(input->bindash_builder && sketchFunc == "BinDash"){
+		try {
+			auto& construction = input->bindash_builder->scratch(sketchInfo.kmerSize);
+			construction.update(input->seq, static_cast<uint64_t>(sketchInfo.seqInfo.length));
+			input->bindash_builder->finishSketch(construction, input->index);
+		} catch (...) { output->error = std::current_exception(); }
+	}
+	else if(sketchFunc == "MinHash" || sketchFunc == "FastKMV" ||
 	   sketchFunc == "ProbMinHash" || sketchFunc == "BinDash" ||
 	   sketchFunc == "HLL" || sketchFunc == "SetSketch"){
 		updateGenericSketch(
@@ -405,10 +412,6 @@ SketchOutput* sketchBySequence(SketchInput* input){
 	}
 	free(input->seq);
 	sketchInfo.id = input->index;
-	if (input->bindash_builder && sketchInfo.binDash) {
-		try { input->bindash_builder->append(*sketchInfo.binDash, input->index); }
-		catch (...) { output->error = std::current_exception(); }
-	}
 	if (input->setsketch_builder && sketchInfo.setSketch) {
 		try { input->setsketch_builder->append(*sketchInfo.setSketch, input->index); }
 		catch (...) { output->error = std::current_exception(); }
@@ -947,7 +950,11 @@ bool sketchSequences(string inputFile, int kmerSize, int sketchSize, int minLen,
 		memcpy(seqCopy, ks1->seq.s, length+1);
 		SketchInfo sketchInfo;
 		sketchInfo.seqInfo = curSeq;
-		if(sketchFunc == "MinHash" || sketchFunc == "FastKMV" ||
+		if(bindash_builder && sketchFunc == "BinDash"){
+			sketchInfo.kmerSize = kmerSize;
+			sketchInfo.sketchSize = sketchSize;
+		}
+		else if(sketchFunc == "MinHash" || sketchFunc == "FastKMV" ||
 		   sketchFunc == "ProbMinHash" || sketchFunc == "BinDash" ||
 		   sketchFunc == "HLL" || sketchFunc == "SetSketch"){
 			initializeGenericSketch(
@@ -1140,9 +1147,17 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 		SketchInfo info;
 		info.id = static_cast<int>(i);
 		info.fileName = fileList[i];
-		initializeGenericSketch(
-			info, sketchFunc, kmerSize, sketchSize,
-			isContainment, containCompress, length_hint);
+		Sketch::BinDash* construction = nullptr;
+		if(bindash_builder && sketchFunc == "BinDash"){
+			info.kmerSize = kmerSize;
+			info.sketchSize = sketchSize;
+			try { construction = &bindash_builder->scratch(kmerSize); }
+			catch (...) { build_errors[i] = std::current_exception(); gzclose(fp); continue; }
+		}else{
+			initializeGenericSketch(
+				info, sketchFunc, kmerSize, sketchSize,
+				isContainment, containCompress, length_hint);
+		}
 		vector<uint64_t> frequency_kmers;
 		if(sketchFunc == "ProbMinHash" && length_hint > 0)
 			frequency_kmers.reserve(static_cast<size_t>(length_hint / 8 + 1));
@@ -1158,16 +1173,17 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 				const string comment = ks->comment.s ? ks->comment.s : "noComment";
 				info.fileSeqs.push_back({name, comment, 0, length});
 			}
-			updateGenericSketch(
+			if(construction) construction->update(ks->seq.s, static_cast<uint64_t>(length));
+			else updateGenericSketch(
 				info, sketchFunc, ks->seq.s, static_cast<uint64_t>(length),
 				frequency_kmers, frequency_total);
 		}
 		kseq_destroy(ks);
 		gzclose(fp);
-		finalizeGenericSketch(info, sketchFunc, frequency_kmers, frequency_total);
+		if(!construction) finalizeGenericSketch(info, sketchFunc, frequency_kmers, frequency_total);
 		if(info.totalSeqLength >= minLen){
-			if (bindash_builder && info.binDash) {
-				try { bindash_builder->append(*info.binDash, static_cast<uint32_t>(i)); }
+			if (construction) {
+				try { bindash_builder->finishSketch(*construction, static_cast<uint32_t>(i)); }
 				catch (...) { build_errors[i] = std::current_exception(); }
 			}
 			if (setsketch_builder && info.setSketch) {
@@ -1186,6 +1202,8 @@ bool sketchFiles(string inputFile, uint64_t minLen, int kmerSize, int sketchSize
 	}
 
 	for (const auto& error : build_errors) if (error) std::rethrow_exception(error);
+	// Preserve input order while moving accepted metadata just once.
+	sketches.reserve(sketches.size() + std::count(keep.begin(), keep.end(), uint8_t(1)));
 	for(size_t i = 0; i < built.size(); ++i){
 		if(!keep[i]) continue;
 		const uint32_t actual_id = static_cast<uint32_t>(sketches.size());

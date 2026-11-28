@@ -2441,7 +2441,12 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 			setsketch_prepared = setsketch_builder->finish(sketches, threads);
 			setsketch_builder.reset();
 		}
-		if (sketch_func_id == SKETCH_BINDASH && !sketches.empty()) {
+		if (bindash_prepared && !sketches.empty()) {
+			const auto& actual = bindash_prepared->data;
+			cerr << "-----BinDash parameters: bins=" << actual.bins
+			     << " bits=" << actual.bits << " k=" << actual.k
+			     << " seed=" << actual.seed << " storage=flat-fused" << endl;
+		} else if (sketch_func_id == SKETCH_BINDASH && !sketches.empty()) {
 			const auto& actual = *sketches.front().binDash;
 			cerr << "-----BinDash parameters: bins=" << actual.getNumBins()
 			     << " bits=" << actual.getBbits() << " k=" << actual.getKmerSize()
