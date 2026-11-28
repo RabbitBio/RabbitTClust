@@ -157,6 +157,13 @@ Saving BinDash sketches alone does not request an unrestricted MST;
 `--append`, RepDB, and `--save-rep` remain limited to MinHash and KSSD.
 FastKMV, ProbMinHash, HLL, and SetSketch run in memory.
 
+BinDash indexed Greedy locates representative keys in bounded tiles of 32 queries
+and 16 bins, reusing each bin's directory across queries. Representative lists
+keep single IDs inline and grow through contiguous blocks of 4, 8, 16, and 32 IDs.
+These layouts apply to both FASTA and saved-sketch input; they preserve distances,
+threshold pruning, representative order, and tie handling. Tile/block sizes do
+not depend on machine identity or dataset labels.
+
 ```bash
 # MinHash is the default; these two commands are equivalent.
 ./clust-greedy -l -i bacteria.list -o minhash.cluster

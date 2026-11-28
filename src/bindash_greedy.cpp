@@ -1,5 +1,6 @@
 #include "bindash_greedy.h"
 #include "bindash_index.h"
+#include "bindash_representatives.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -15,134 +16,8 @@
 
 namespace {
 
-struct ActivePosting {
-    uint32_t head;
-    uint32_t length;
-    uint32_t bin;
-};
-
-// Each posting key includes the bin position and all 16 signature bits. When
-// sketch construction supplied a shared index, reuse its compact key IDs and
-// activate only representative occurrences. Queries never scan nonrepresentative
-// whole-input postings. The standalone oracle/API keeps the sparse-key fallback.
-class RepresentativeIndex {
-    struct Posting {
-        uint32_t representative;
-        uint32_t next;
-        uint32_t length;
-    };
-    static constexpr uint32_t none = std::numeric_limits<uint32_t>::max();
-    const rabbit_bindash::Index* shared_ = nullptr;
-    bool compact_shared_ = false;
-    rabbit_numa::Vector<uint32_t> compact_heads_;
-    size_t active_keys_ = 0;
-    phmap::flat_hash_map<uint64_t, uint32_t> heads_;
-    rabbit_numa::Vector<Posting> postings_;
-
-    uint32_t head(uint64_t slot) const {
-        if (compact_shared_) return compact_heads_[slot];
-        const auto found = heads_.find(slot);
-        return found == heads_.end() ? none : found->second;
-    }
-
-public:
-    explicit RepresentativeIndex(const rabbit_bindash::Index* shared = nullptr,
-                                 bool compact_shared = true, int node = -1)
-        : shared_(shared), compact_shared_(shared && compact_shared),
-          compact_heads_(compact_shared_ ? shared->keys() : 0, none, rabbit_numa::Allocator<uint32_t>(node)),
-          postings_(rabbit_numa::Allocator<Posting>(node)) {}
-
-    // Only the per-batch sparse delta is cleared. Retain its allocations, and
-    // never allocate/clear a whole-library heads array for every small batch.
-    void clearDelta() {
-        if (compact_shared_)
-            throw std::logic_error("Cannot clear the frozen BinDash representative view as a delta");
-        heads_.clear();
-        postings_.clear();
-        active_keys_ = 0;
-    }
-
-    void add(uint32_t representative, const uint64_t* slots, uint32_t bins) {
-        if (postings_.size() > static_cast<size_t>(none) - bins)
-            throw std::length_error("BinDash representative posting pool exceeds 32-bit offsets");
-        for (uint32_t bin = 0; bin < bins; ++bin) {
-            uint32_t* head_ptr;
-            head_ptr = compact_shared_ ? &compact_heads_[slots[bin]] :
-                &heads_.try_emplace(slots[bin], none).first->second;
-            uint32_t& head = *head_ptr;
-            if (head == none) ++active_keys_;
-            const uint32_t length = head == none ? 1 : postings_[head].length + 1;
-            postings_.push_back({representative, head, length});
-            head = static_cast<uint32_t>(postings_.size() - 1);
-        }
-    }
-
-    // Called in the serial phase; no vector resize or hash insertion is
-    // permitted while the following per-bin activation loop is running.
-    size_t prepareActivation(size_t representatives, uint32_t bins) {
-        const size_t base = postings_.size();
-        if (representatives > (size_t(none) - base) / bins)
-            throw std::length_error("BinDash representative posting pool exceeds 32-bit offsets");
-        postings_.resize(base + representatives * bins);
-        return base;
-    }
-
-    size_t activateBin(uint32_t bin, const std::vector<uint32_t>& representatives,
-                       size_t first, size_t query_begin, const uint64_t* slots,
-                       uint32_t bins, size_t base) {
-        size_t new_keys = 0;
-        // Distinct bins have disjoint key slots and posting cells. Each bin
-        // inserts representatives in exactly the original serial order.
-        for (size_t i = first; i < representatives.size(); ++i) {
-            const uint32_t rep = representatives[i];
-            const uint64_t slot = slots[(size_t(rep) - query_begin) * bins + bin];
-            uint32_t& head = compact_heads_[slot];
-            if (head == none) ++new_keys;
-            const uint32_t length = head == none ? 1 : postings_[head].length + 1;
-            const size_t pos = base + (i - first) * bins + bin;
-            postings_[pos] = {rep, head, length};
-            head = uint32_t(pos);
-        }
-        return new_keys;
-    }
-    void activated(size_t new_keys) { active_keys_ += new_keys; }
-
-    uint64_t count(const uint64_t* slots, uint32_t bins,
-                   rabbit_bindash::Scratch& scratch) const {
-        scratch.begin();
-        uint64_t visits = 0;
-        for (uint32_t bin = 0; bin < bins; ++bin) {
-            for (uint32_t pos = head(slots[bin]); pos != none; pos = postings_[pos].next) {
-                scratch.add(postings_[pos].representative);
-                ++visits;
-            }
-        }
-        return visits;
-    }
-
-    uint64_t gather(const uint64_t* slots, uint32_t bins,
-                    std::vector<ActivePosting>& order) const {
-        order.clear();
-        uint64_t total = 0;
-        for (uint32_t bin = 0; bin < bins; ++bin) {
-            const uint32_t pos = head(slots[bin]);
-            if (pos == none) continue;
-            const uint32_t length = postings_[pos].length;
-            order.push_back({pos, length, bin});
-            total += length;
-        }
-        return total;
-    }
-
-    template<class Visitor>
-    void visit(uint32_t head, Visitor&& visitor) const {
-        for (uint32_t pos = head; pos != none; pos = postings_[pos].next)
-            visitor(postings_[pos].representative);
-    }
-
-    size_t keys() const { return active_keys_; }
-    size_t postings() const { return postings_.size(); }
-};
+using rabbit_bindash::ActivePosting;
+using rabbit_bindash::RepresentativeIndex;
 
 struct BestMatch {
     int representative = -1;
@@ -196,7 +71,7 @@ BestMatch nearestSnapshot(const RepresentativeIndex& index,
         ++stats.counted_queries;
         stats.postings += all_visits;
         for (const auto& posting : order)
-            index.visit(posting.head, [&](uint32_t id) { scratch.add(id); });
+            index.visit(posting, [&](uint32_t id) { scratch.add(id); });
         stats.candidates += scratch.touched.size();
         for (uint32_t id : scratch.touched) {
             const uint32_t common = scratch.counts[id];
@@ -223,7 +98,7 @@ BestMatch nearestSnapshot(const RepresentativeIndex& index,
             ++stats.prefix_stops;
             break;
         }
-        index.visit(order[p].head, [&](uint32_t id) {
+        index.visit(order[p], [&](uint32_t id) {
             ++stats.postings;
             if (scratch.marks[id] == scratch.epoch) return;
             scratch.add(id);
@@ -273,7 +148,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
     const int workers = std::min({threads, static_cast<int>(data.size()), 256});
     const size_t batch_size = std::min<size_t>(256, static_cast<size_t>(workers) * 4);
 
-    RepresentativeIndex index(prepared ? &prepared->index : nullptr);
+    RepresentativeIndex index(data.bins, prepared ? &prepared->index : nullptr);
     const auto numa = prepared && rabbit_numa::mode() != rabbit_numa::Mode::Off ? prepared->numa : nullptr;
     // Replicate the active representative view, not just its immutable key
     // directory. All copies receive the same ordered batch delta at barriers.
@@ -281,13 +156,13 @@ std::vector<std::vector<int>> bindashGreedyCluster(
     if (numa) {
         try {
             for (size_t n = 0; n < numa->nodes.size(); ++n)
-                node_indexes.emplace_back(new RepresentativeIndex(numa->index[n].get(), true, numa->nodes[n].id));
+                node_indexes.emplace_back(new RepresentativeIndex(data.bins, numa->index[n].get(), true, numa->nodes[n].id));
         } catch (const std::exception& e) {
             node_indexes.clear();
             std::cerr << "BinDash Greedy NUMA active-view fallback: " << e.what() << '\n';
         }
     }
-    RepresentativeIndex delta_index(prepared ? &prepared->index : nullptr, false);
+    RepresentativeIndex delta_index(data.bins, prepared ? &prepared->index : nullptr, false);
     rabbit_bindash::Scratch delta_scratch(data.size());
     delta_scratch.touched.reserve(batch_size);
     std::vector<uint32_t> representatives;
@@ -299,9 +174,13 @@ std::vector<std::vector<int>> bindashGreedyCluster(
     std::vector<uint64_t> batch_slots(batch_size * data.bins);
     std::vector<std::exception_ptr> slot_errors(batch_size);
     std::vector<size_t> activation_keys(data.bins);
-    size_t activation_base = 0;
-    std::vector<size_t> node_activation_base(node_indexes.size());
     std::vector<size_t> node_activation_keys(node_indexes.size() * data.bins);
+    std::vector<std::exception_ptr> activation_errors(data.bins * (1 + node_indexes.size()));
+    const size_t bin_tiles = (data.bins + rabbit_bindash::Index::binTile - 1) / rabbit_bindash::Index::binTile;
+    const size_t lookup_tasks = ((batch_size + rabbit_bindash::Index::queryTile - 1) /
+                                rabbit_bindash::Index::queryTile) * bin_tiles;
+    std::vector<uint32_t> batch_queries(batch_size);
+    std::vector<std::exception_ptr> lookup_errors(lookup_tasks);
     std::vector<int> numa_workers(workers, -1);
     std::vector<BestMatch> best(batch_size);
     std::vector<QueryStats> stats(workers);
@@ -322,6 +201,9 @@ std::vector<std::vector<int>> bindashGreedyCluster(
               << " minimum_common=" << minimum_common << " threads=" << workers
               << " index_source=" << (prepared ? "sketch-time-active-view" : "standalone")
               << " prepared_keys=" << (prepared ? prepared->index.keys() : 0)
+              << " query_tile=" << rabbit_bindash::Index::queryTile
+              << " bin_tile=" << rabbit_bindash::Index::binTile
+              << " representative_layout=adaptive-blocks"
               << " snapshot_batch=" << batch_size << '\n';
 
     // One persistent parallel region, not one fork per input genome. A batch
@@ -359,6 +241,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
 #pragma omp single
             {
                 frozen_representatives = representatives.size();
+                for (size_t q = begin; q < end; ++q) batch_queries[q - begin] = uint32_t(q);
                 phase_start = omp_get_wtime();
                 try {
                     // Reserve geometrically outside worker queries, making
@@ -378,6 +261,28 @@ std::vector<std::vector<int>> bindashGreedyCluster(
                 }
             }
             if (failure) break;
+            if (prepared) {
+                // Each task handles a query tile and a bin tile. All queries
+                // in the tile reuse a bin's key directory before advancing.
+#pragma omp for schedule(static)
+                for (size_t task = 0; task < lookup_tasks; ++task) {
+                    lookup_errors[task] = nullptr;
+                    const size_t q = (task / bin_tiles) * rabbit_bindash::Index::queryTile;
+                    if (q >= end - begin) continue;
+                    const uint32_t b = uint32_t(task % bin_tiles) * rabbit_bindash::Index::binTile;
+                    try {
+                        local_keys->keyIdsTile(local_data, batch_queries.data() + q,
+                            std::min(rabbit_bindash::Index::queryTile, end - begin - q), b,
+                            std::min(rabbit_bindash::Index::binTile, data.bins - b),
+                            batch_slots.data() + q * data.bins);
+                    } catch (...) { lookup_errors[task] = std::current_exception(); }
+                }
+#pragma omp single
+                {
+                    for (auto error : lookup_errors) if (error) { failure = error; break; }
+                }
+                if (failure) break;
+            }
             const uint16_t* previous_values = nullptr;
             BestMatch previous_best;
 #pragma omp for schedule(dynamic, 1)
@@ -396,7 +301,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
                 slot_errors[offset] = nullptr;
                 try {
                     for (uint32_t bin = 0; bin < data.bins; ++bin) {
-                        const uint64_t slot = prepared ? local_keys->keyId(bin, values[bin]) :
+                        const uint64_t slot = prepared ? slots[bin] :
                             (uint64_t(bin) << 16) | values[bin];
                         if (prepared && slot == rabbit_bindash::Index::missingKey)
                             throw std::invalid_argument("Prepared BinDash index lacks a query key");
@@ -461,20 +366,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
                             clusters[representative_cluster[match.representative]].push_back(static_cast<int>(query));
                         }
                     }
-                    if (prepared) {
-                        activation_base = index.prepareActivation(
-                            representatives.size() - frozen_representatives, data.bins);
-                        try {
-                            for (size_t n = 0; n < node_indexes.size(); ++n)
-                                node_activation_base[n] = node_indexes[n]->prepareActivation(
-                                    representatives.size() - frozen_representatives, data.bins);
-                        } catch (const std::exception& e) {
-                            // The authoritative shared view is still valid;
-                            // never keep a partially updated replica in use.
-                            node_indexes.clear();
-                            std::cerr << "BinDash Greedy NUMA growth fallback: " << e.what() << '\n';
-                        }
-                    } else {
+                    if (!prepared) {
                         // Standalone sparse-map insertion stays serial; the
                         // production Prepared path below activates by bin.
                         for (size_t i = frozen_representatives; i < representatives.size(); ++i)
@@ -490,26 +382,41 @@ std::vector<std::vector<int>> bindashGreedyCluster(
             if (failure) break;
             if (prepared) {
 #pragma omp for schedule(static)
-                for (uint32_t bin = 0; bin < data.bins; ++bin)
-                    activation_keys[bin] = index.activateBin(bin, representatives,
-                        frozen_representatives, begin, batch_slots.data(), data.bins, activation_base);
-#pragma omp for schedule(static)
-                for (size_t task = 0; task < node_indexes.size() * data.bins; ++task) {
-                    const size_t n = task / data.bins;
-                    const uint32_t bin = task % data.bins;
-                    node_activation_keys[task] = node_indexes[n]->activateBin(bin, representatives,
-                        frozen_representatives, begin, batch_slots.data(), data.bins, node_activation_base[n]);
+                for (size_t task = 0; task < activation_errors.size(); ++task) {
+                    activation_errors[task] = nullptr;
+                    const size_t replica = task / data.bins;
+                    const uint32_t bin = uint32_t(task % data.bins);
+                    try {
+                        if (replica == 0)
+                            activation_keys[bin] = index.activateBin(bin, representatives,
+                                frozen_representatives, begin, batch_slots.data(), data.bins);
+                        else if (replica <= node_indexes.size())
+                            node_activation_keys[(replica - 1) * data.bins + bin] =
+                                node_indexes[replica - 1]->activateBin(bin, representatives,
+                                    frozen_representatives, begin, batch_slots.data(), data.bins);
+                    } catch (...) { activation_errors[task] = std::current_exception(); }
                 }
 #pragma omp single
                 {
+                    // A shared allocation failure aborts safely outside the
+                    // parallel region; optional replica failures use shared data.
+                    for (size_t b = 0; b < data.bins; ++b)
+                        if (activation_errors[b]) { failure = activation_errors[b]; break; }
+                    for (size_t i = data.bins; i < activation_errors.size(); ++i)
+                        if (activation_errors[i]) {
+                            node_indexes.clear();
+                            std::cerr << "BinDash Greedy NUMA growth fallback: block allocation failed\n";
+                            break;
+                        }
+                    const size_t new_postings = (representatives.size() - frozen_representatives) * data.bins;
                     size_t keys = 0;
                     for (size_t count : activation_keys) keys += count;
-                    index.activated(keys);
+                    index.activated(keys, new_postings);
                     for (size_t n = 0; n < node_indexes.size(); ++n) {
                         size_t node_keys = 0;
                         for (uint32_t bin = 0; bin < data.bins; ++bin)
                             node_keys += node_activation_keys[n * data.bins + bin];
-                        node_indexes[n]->activated(node_keys);
+                        node_indexes[n]->activated(node_keys, new_postings);
                     }
                     activation_seconds += omp_get_wtime() - phase_start;
                 }
@@ -535,6 +442,7 @@ std::vector<std::vector<int>> bindashGreedyCluster(
     std::cerr << "BinDash inverted Greedy done: representatives=" << clusters.size()
               << " numa_bound_workers=" << std::count_if(numa_workers.begin(), numa_workers.end(), [](int n) { return n >= 0; })
               << " numa_active_copies=" << node_indexes.size()
+              << " representative_block_bytes=" << index.blockBytes()
               << " index_keys=" << index.keys() << " index_postings=" << index.postings()
               << " queries=" << totals.queries << " exact_query_reuse=" << totals.reused
               << " available_posting_visits=" << totals.available_postings

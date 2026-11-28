@@ -1,5 +1,6 @@
 #include "bindash_index.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -206,13 +207,20 @@ std::shared_ptr<const NumaReplicas> NumaReplicas::create(const Data& data, const
         std::cerr << "-----BinDash NUMA: shared fallback (fewer than two usable CPU/memory nodes)\n";
         return {};
     }
-    // Include a conservative worst-case geometrically grown Greedy posting
-    // pool plus heads. Leave >=75% of available host/cgroup memory untouched
-    // by replicas; also check free/reclaimable file pages on each chosen node.
-    const long double per_node = readonly_bytes + 24.0L * data.size() * data.bins + 4.0L * index.keys();
+    // Greedy replicas include geometrically grown representative block arenas.
+    // Other executables retain their existing replica budget and policy.
+#ifdef GREEDY_CLUST
+    constexpr size_t posting_bytes_per_entry = 32, mappings_per_bin = 7;
+#else
+    constexpr size_t posting_bytes_per_entry = 24, mappings_per_bin = 3;
+#endif
+    // Leave >=75% of available host/cgroup memory untouched by replicas;
+    // also check free/reclaimable file pages on each chosen node.
+    const long double per_node = readonly_bytes + static_cast<long double>(posting_bytes_per_entry) *
+        data.size() * data.bins + 4.0L * index.keys();
     const size_t count = result->nodes.size();
     bool fits = per_node * count <= rabbit_numa::availableMemory() / 4 &&
-        count * (size_t(data.bins) * 3 + 8) < rabbit_numa::mappingLimit() / 2;
+        count * (size_t(data.bins) * mappings_per_bin + 8) < rabbit_numa::mappingLimit() / 2;
     for (const auto& node : result->nodes) fits = fits && per_node <= node.free_bytes / 2;
     if (!fits) {
         std::cerr << "-----BinDash NUMA: shared fallback (replica memory/mapping budget)\n";
@@ -299,6 +307,55 @@ size_t Index::keyId(uint32_t bin, uint16_t value) const {
     const auto found = std::lower_bound(source.values.begin(), source.values.end(), value);
     if (found == source.values.end() || *found != value) return missingKey;
     return source.key_offset + size_t(found - source.values.begin());
+}
+
+template<class Emit>
+void Index::lookupTile(const Data& data, const uint32_t* queries, size_t count,
+                       uint32_t first_bin, uint32_t bin_count, Emit&& emit) const {
+    require(count <= queryTile && bin_count <= binTile && data.bins == bins_.size() &&
+            first_bin <= data.bins && bin_count <= data.bins - first_bin,
+            "Invalid BinDash lookup tile");
+    // Transpose just this tile: both signature reads and result writes touch
+    // short adjacent runs, while all queries reuse the current bin directory.
+    uint16_t values[binTile][queryTile];
+    for (size_t q = 0; q < count; ++q) {
+        const auto* row = data.row(queries[q]) + first_bin;
+        for (uint32_t b = 0; b < bin_count; ++b) values[b][q] = row[b];
+    }
+    for (uint32_t b = 0; b < bin_count; ++b) {
+        const auto& source = bins_[first_bin + b];
+        std::array<size_t, queryTile> lower{}, remaining;
+        remaining.fill(source.values.size());
+        // Interleave binary-search steps, exposing independent memory reads
+        // rather than completing a dependent search for each query in turn.
+        bool searching = count && !source.values.empty();
+        while (searching) {
+            searching = false;
+            for (size_t q = 0; q < count; ++q) {
+                if (!remaining[q]) continue;
+                const size_t half = remaining[q] / 2;
+                const size_t middle = lower[q] + half;
+                if (source.values[middle] < values[b][q]) {
+                    lower[q] = middle + 1;
+                    remaining[q] -= half + 1;
+                } else remaining[q] = half;
+                searching |= remaining[q] != 0;
+            }
+        }
+        for (size_t q = 0; q < count; ++q) {
+            const size_t position = lower[q];
+            const bool found = position < source.values.size() && source.values[position] == values[b][q];
+            emit(q * data.bins + first_bin + b, source, position, found);
+        }
+    }
+}
+
+void Index::keyIdsTile(const Data& data, const uint32_t* queries, size_t count,
+                       uint32_t first_bin, uint32_t bin_count, uint64_t* output) const {
+    lookupTile(data, queries, count, first_bin, bin_count,
+        [&](size_t cell, const Bin& source, size_t position, bool found) {
+            output[cell] = found ? source.key_offset + position : missingKey;
+        });
 }
 
 size_t Index::bytes() const {

@@ -66,10 +66,19 @@ struct Posting {
 class Index {
 public:
     static constexpr size_t missingKey = std::numeric_limits<size_t>::max();
+    // Small, fixed working tiles, independent of host and dataset. Lookup
+    // transposes at most 1 KiB of values and interleaves independent searches
+    // against one bin's directory before moving to the next bin.
+    static constexpr size_t queryTile = 32;
+    static constexpr uint32_t binTile = 16;
     Index(const Data& data, int threads);
     Index(const Data& data, const std::vector<uint32_t>& ids, int threads);
     Posting lookup(uint32_t bin, uint16_t value) const;
     size_t keyId(uint32_t bin, uint16_t value) const;
+    // Output is query-major, with data.bins cells per query; only this tile's
+    // cells are written. Concurrent, disjoint tiles require no synchronization.
+    void keyIdsTile(const Data& data, const uint32_t* queries, size_t count,
+                    uint32_t first_bin, uint32_t bin_count, uint64_t* output) const;
     size_t postings() const { return postings_; }
     size_t keys() const { return keys_; }
     size_t bytes() const;
@@ -89,6 +98,9 @@ private:
     std::vector<Bin> bins_;
     size_t postings_ = 0, keys_ = 0;
     void build(const Data& data, std::vector<uint32_t> ids, int threads);
+    template<class Emit>
+    void lookupTile(const Data& data, const uint32_t* queries, size_t count,
+                    uint32_t first_bin, uint32_t bin_count, Emit&& emit) const;
 };
 
 struct NumaReplicas {

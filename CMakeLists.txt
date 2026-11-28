@@ -312,6 +312,10 @@ if(BUILD_BLOCK_GRAPH)
 endif()
 
 if(BUILD_TESTING)
+	add_executable(bindash-clustering-test tests/bindash_clustering_test.cpp
+		src/bindash_index.cpp src/bindash_greedy.cpp src/bindash_mst.cpp src/numa_locality.cpp)
+	target_link_libraries(bindash-clustering-test rabbitsketch_embedded z)
+	add_test(NAME bindash-clustering-test COMMAND bindash-clustering-test)
 	find_package(PythonInterp 3 QUIET)
 	if(PYTHONINTERP_FOUND AND NOT USE_DBSCAN)
 		if(USE_GREEDY)
