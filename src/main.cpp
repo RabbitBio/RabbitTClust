@@ -213,7 +213,7 @@ int main(int argc, char * argv[]){
 	auto option_drlevel = app.add_option("--drlevel", drlevel, "set the dimension-reduction level for KSSD sketches in [0, 3] (default: 3, sampling: 1/4096)");
 #elif !defined(GREEDY_CLUST)
 	auto option_premsted = app.add_option("--premsted", folder_path, "clustering by the pre-generated mst files rather than genomes for clust-mst");
-	app.add_flag("--full-mst", full_mst, "disable threshold-forest pruning (also automatic for saved MSTs, tree export, density and threshold analysis)");
+	app.add_flag("--full-mst", full_mst, "disable default threshold-forest pruning; MinHash/KSSD also save a reusable MST unless --no-save (automatic for tree export, density, threshold analysis and saved representative state)");
 	auto flag_newick_tree = app.add_flag("--newick-tree", is_newick_tree, "output the newick tree format file for clust-mst");
 	auto flag_phylip_tree = app.add_flag("--phylip-tree", is_phylip_tree, "output a PHYLIP-compatible tree file: tree count followed by the Newick-formatted MST");
 	auto flag_nexus_tree = app.add_flag("--nexus-tree", is_nexus_tree, "output the NEXUS tree format file for clust-mst");

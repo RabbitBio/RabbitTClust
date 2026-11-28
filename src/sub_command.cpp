@@ -2049,7 +2049,10 @@ void clust_from_genome_fast(const string inputFile, string outputFile, string fo
 
 void compute_kssd_clusters(vector<KssdSketchInfo>& sketches, const KssdParameters info, bool sketchByFile, bool no_dense, bool isContainment, const string folder_path, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, double threshold, bool isSave, int threads, double dedup_dist, int reps_per_cluster, bool save_rep_index, KssdInvertedIndex* inverted_index, bool full_mst){
 #ifndef GREEDY_CLUST
-	const double mst_cutoff = selectMstCutoff(threshold, full_mst || isSave || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability);
+	// Saving reusable sketches/indexes must not disable the default forest.
+	// Legacy MST files have no cutoff metadata: only persist unrestricted trees.
+	const bool require_full_mst = full_mst || (save_rep_index && isSave) || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability;
+	const double mst_cutoff = selectMstCutoff(threshold, require_full_mst);
 #endif
 	vector<vector<int>> cluster;
 	double t2 = get_sec();
@@ -2095,12 +2098,14 @@ void compute_kssd_clusters(vector<KssdSketchInfo>& sketches, const KssdParameter
 	cerr << "========time of generateMST is: " << t3 - t2 << "========" << endl;
 #endif
 	//string sketch_func_id = "fast_kssd_sketch";
-	if(isSave){
+	if(isSave && require_full_mst){
 		if(!no_dense){
 			saveANI(folder_path, aniArr, 1);
 			saveDense(folder_path, denseArr, denseSpan, sketches.size());
 		}
 		saveKssdMST(sketches, mst, folder_path, sketchByFile);
+	} else if(isSave){
+		cerr << "-----saved sketches/index only; threshold forest is not a reusable MST (use --full-mst to save one)" << endl;
 	}
 	double t4 = get_sec();
 #ifdef Timer
@@ -3076,7 +3081,9 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 
 	void compute_clusters(vector<SketchInfo>& sketches, bool sketchByFile, string outputFile, bool is_newick_tree, bool is_phylip_tree, bool is_nexus_tree, bool is_linkage_matrix, bool is_auto_threshold, bool is_stability, bool no_dense, string folder_path, int sketch_func_id, double threshold, bool isSave, int threads, bool use_inverted_index, bool save_rep_index, MinHashInvertedIndex* inverted_index, const rabbit_bindash::Prepared* bindash_prepared, const rabbit_setsketch::Prepared* setsketch_prepared, bool full_mst){
 #ifndef GREEDY_CLUST
-	const double mst_cutoff = selectMstCutoff(threshold, full_mst || isSave || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability);
+	// Match KSSD: cache persistence alone is not a request for a full tree.
+	const bool require_full_mst = full_mst || (save_rep_index && isSave) || !no_dense || is_newick_tree || is_phylip_tree || is_nexus_tree || is_linkage_matrix || is_auto_threshold || is_stability;
+	const double mst_cutoff = selectMstCutoff(threshold, require_full_mst);
 #endif
 		vector<vector<int>> cluster;
 		double t2 = get_sec();
@@ -3120,8 +3127,8 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		uint64_t* aniArr; //= new uint64_t[101];
 		int denseSpan = DENSE_SPAN;
 		
-		// Fixed-threshold runs need only a forest. Persistence/tree/statistics
-		// modes keep the existing unrestricted path through mst_cutoff == 1.
+		// Fixed-threshold runs need only a forest, even when sketches are saved.
+		// Full-tree/state/statistics modes retain unrestricted searches.
 		vector<EdgeInfo> mst;
 		if(sketch_func_id == SKETCH_BINDASH && use_inverted_index && no_dense) {
 			denseArr = nullptr; aniArr = nullptr;
@@ -3193,8 +3200,10 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 #ifdef Timer
 		cerr << "========time of generateMST is: " << t3 - t2 << "========" << endl;
 #endif
-		if(isSave){
+		if(isSave && require_full_mst){
 			saveMST(sketches, mst, folder_path, sketchByFile);
+		} else if(isSave){
+			cerr << "-----saved sketches/index only; threshold forest is not a reusable MST (use --full-mst to save one)" << endl;
 		}
 		double t4 = get_sec();
 #ifdef Timer

@@ -54,6 +54,8 @@ void loadMST(string folderPath, vector<EdgeInfo>& mst)
 	FILE* fp_mst = fopen(file_mst.c_str(), "r");
 	if(!fp_mst){
 		cerr << "ERROR: loadMST(), cannot open the file: " <<  file_mst << endl;
+		cerr << "A sketch-only cache supports --presketched, not --premsted or classic --append. "
+		     << "To save a reusable MST, run the original input with --full-mst and without --no-save." << endl;
 		exit(1);
 	}
 	size_t mst_size;
