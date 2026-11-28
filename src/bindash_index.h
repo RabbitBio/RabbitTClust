@@ -28,6 +28,7 @@ public:
     const uint16_t* row(uint32_t id) const;
     void decode(uint32_t id, uint16_t* destination) const;
     const uint64_t* signatures(uint32_t id) const;
+    uint32_t rawNonempty(uint32_t id) const { return raw_nonempty_.at(id); }
     size_t packedWords() const { return size_t(bins / 64) * bits; }
     void validateInput(const std::vector<SketchInfo>& input) const;
     uint32_t common(uint32_t a, uint32_t b) const;
@@ -46,6 +47,7 @@ private:
     Data(const std::vector<SketchInfo>& input, uint32_t bins, int k, uint64_t seed);
     void initializeDistances();
     std::vector<int> original_ids_;
+    std::vector<uint32_t> raw_nonempty_;
     rabbit_numa::Vector<uint16_t> values_;
     rabbit_numa::Vector<uint64_t> packed_;
     std::vector<double> distances_;
@@ -124,6 +126,10 @@ public:
     // Consume the scratch directly into posting shards and flat packed rows.
     // Final SketchInfo records contain metadata only (binDash == nullptr).
     void finishSketch(Sketch::BinDash& sketch, uint32_t original_id);
+    // Import already finalized signatures without retaining one object per
+    // genome. Consumed into the same shards used by sequence construction.
+    void appendPacked(const uint64_t* packed, size_t words, uint32_t raw_nonempty,
+                      uint32_t original_id, int k, uint64_t seed);
     // Call only after all append workers have joined. Each ID occurs once.
     std::unique_ptr<Prepared> finish(const std::vector<SketchInfo>& finalsorted,
                                      int threads);

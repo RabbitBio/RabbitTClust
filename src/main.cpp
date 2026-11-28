@@ -29,6 +29,7 @@
 #include "MST_IO.h"
 #include <math.h>
 #include "Sketch_IO.h"
+#include "bindash_io.h"
 
 #ifdef GREEDY_CLUST
 #include "greedy.h"
@@ -286,6 +287,13 @@ int main(int argc, char * argv[]){
 		     << "minhash, kssd, fastkmv, probminhash, bindash, hll, setsketch" << endl;
 		return 1;
 	}
+	if (*option_presketched && rabbit_bindash::isSketchFolder(folder_path)) {
+		if (is_fast || (option_sketch->count() && canonical_sketch != "BinDash")) {
+			cerr << "ERROR: --sketch conflicts with the saved BinDash sketch type" << endl;
+			return 1;
+		}
+		canonical_sketch = "BinDash";
+	}
 	if(is_fast){
 		if(option_sketch->count() > 0 && canonical_sketch != "KSSD"){
 			cerr << "ERROR: --fast is an alias for --sketch kssd and conflicts with --sketch "
@@ -333,10 +341,20 @@ int main(int argc, char * argv[]){
 			cerr << "ERROR: --containment is currently supported only by minhash and kssd" << endl;
 			return 1;
 		}
-		if(!repdb_path.empty() || *option_append || *option_presketched || save_rep_index){
-			cerr << "ERROR: --db, --append, --presketched, and --save-rep currently support only minhash and kssd" << endl;
+		if(!repdb_path.empty() || *option_append || save_rep_index){
+			cerr << "ERROR: --db, --append, and --save-rep currently support only minhash and kssd" << endl;
 			return 1;
 		}
+		if (*option_presketched && selected_sketch_id != SKETCH_BINDASH) {
+			cerr << "ERROR: --presketched currently supports minhash, kssd, and bindash" << endl;
+			return 1;
+		}
+#if defined(DBSCAN_CLUST) || defined(LEIDEN_CLUST)
+		if (*option_presketched && selected_sketch_id == SKETCH_BINDASH) {
+			cerr << "ERROR: BinDash --presketched currently supports Greedy and MST" << endl;
+			return 1;
+		}
+#endif
 		// All RabbitSketch alternatives use a fixed register/sketch budget.
 		// Prevent the legacy greedy MinHash tuner from switching to containment.
 		isJaccard = true;
@@ -748,6 +766,29 @@ int main(int argc, char * argv[]){
 #endif
 	
 	if(*option_presketched && !*option_append){
+		if (selected_sketch_id == SKETCH_BINDASH) {
+			try {
+				const auto header = rabbit_bindash::sketchHeader(folder_path);
+				if (*option_kmer_size && kmerSize != int(header.k))
+					throw std::invalid_argument("-k conflicts with the saved BinDash k-mer size");
+				const uint64_t requested_bins = ((uint64_t(std::max(sketchSize, 64)) + 63) / 64) * 64;
+				if (*option_sketch_size && requested_bins != header.bins)
+					throw std::invalid_argument("-s conflicts with the saved BinDash bin count");
+				vector<SketchInfo> sketches;
+				bool by_file = false;
+				auto prepared = rabbit_bindash::loadSketchFolder(folder_path, sketches, by_file,
+				    threads, use_inverted_index && no_dense);
+				compute_clusters(sketches, by_file, outputFile, is_newick_tree, is_phylip_tree,
+				    is_nexus_tree, is_linkage_matrix, is_auto_threshold, is_stability, no_dense,
+				    folder_path, SKETCH_BINDASH, threshold, false, threads, use_inverted_index,
+				    false, nullptr, prepared.get(), nullptr, full_mst);
+				for (auto& info : sketches) delete info.binDash;
+				return 0;
+			} catch (const std::exception& e) {
+				cerr << "ERROR: " << e.what() << endl;
+				return 1;
+			}
+		}
 		clust_from_sketches(folder_path, outputFile, is_newick_tree, is_phylip_tree, is_nexus_tree, is_auto_threshold, is_stability, no_dense, threshold, threads, use_inverted_index, save_rep_index, full_mst);
 		return 0;
 	}

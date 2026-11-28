@@ -143,7 +143,19 @@ The common CLI defaults are `-k 19`, `-s 1000`, `-d 0.05`, `-m 10000`, and all d
 | HLL | 1,024 registers (`p=10`); Ertl joint-MLE Jaccard estimator |
 | SetSketch | 1,024 registers (`p=10`); base 2, `a=5`; joint-MLE Jaccard estimator |
 
-Persistent `--presketched`, `--append`, RepDB, and `--save-rep` workflows currently remain limited to MinHash and KSSD. The five additional implementations run in memory.
+`--presketched` supports MinHash, KSSD, and native BinDash (Greedy/MST).
+Fresh BinDash runs save finalized signatures and genome metadata in the logged
+sketch directory unless `-e/--no-save` is set. Reload with
+`./clust-mst --sketch bindash --presketched <directory> -d 0.05 -t 64 -o clusters`.
+The saved parameters and original IDs are preserved; conflicting explicit `-k`
+or `-s` options are rejected. Loading reconstructs the same prepared inverted
+index and applies the same NUMA policy as FASTA construction: MST uses automatic
+replicas when resource limits permit, while Greedy defaults to shared storage.
+Load/index preparation time is logged separately from core clustering time.
+Saving BinDash sketches alone does not request an unrestricted MST;
+`--full-mst` and tree/statistics options retain their usual behavior.
+`--append`, RepDB, and `--save-rep` remain limited to MinHash and KSSD.
+FastKMV, ProbMinHash, HLL, and SetSketch run in memory.
 
 ```bash
 # MinHash is the default; these two commands are equivalent.

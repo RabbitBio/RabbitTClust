@@ -312,6 +312,18 @@ if(BUILD_BLOCK_GRAPH)
 endif()
 
 if(BUILD_TESTING)
+	find_package(PythonInterp 3 QUIET)
+	if(PYTHONINTERP_FOUND AND NOT USE_DBSCAN)
+		if(USE_GREEDY)
+			add_test(NAME bindash-presketched COMMAND ${PYTHON_EXECUTABLE}
+				${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bindash_presketched.py
+				--binary $<TARGET_FILE:clust-greedy> --mode greedy)
+		else()
+			add_test(NAME bindash-presketched COMMAND ${PYTHON_EXECUTABLE}
+				${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bindash_presketched.py
+				--binary $<TARGET_FILE:clust-mst> --mode mst)
+		endif()
+	endif()
 	add_executable(mst-tree-format-test
 		tests/mst_tree_format_test.cpp
 		src/TreeFormat.cpp)

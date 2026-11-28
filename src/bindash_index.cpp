@@ -54,6 +54,7 @@ Data::Data(const std::vector<SketchInfo>& input, int threads, bool cache_values)
         require(packed.size() == packedWords(), "Incomplete BinDash packed signature");
         std::copy(packed.begin(), packed.end(), packed_.data() + original_ids_.size() * packedWords());
         original_ids_.push_back(info.id);
+        raw_nonempty_.push_back(value.getRawNonempty());
     }
     initializeDistances();
     if (cache_values) {
@@ -70,6 +71,7 @@ Data::Data(const std::vector<SketchInfo>& input, uint32_t count, int kmer, uint6
     require(bins > 0 && bins % 64 == 0 && bins < UINT32_MAX && k > 0,
             "Invalid flat BinDash parameters");
     original_ids_.reserve(input.size());
+    raw_nonempty_.resize(input.size());
     for (const auto& info : input) {
         require(info.kmerSize == k && !info.isContainment, "Incompatible flat BinDash metadata");
         original_ids_.push_back(info.id);
@@ -121,6 +123,7 @@ const uint16_t* Data::row(uint32_t id) const {
 
 Data::Data(const Data& source, int node)
     : bins(source.bins), bits(source.bits), k(source.k), seed(source.seed), original_ids_(source.original_ids_),
+      raw_nonempty_(source.raw_nonempty_),
       values_(source.values_.begin(), source.values_.end(), rabbit_numa::Allocator<uint16_t>(node)),
       packed_(source.packed_.begin(), source.packed_.end(), rabbit_numa::Allocator<uint64_t>(node)),
       distances_(source.distances_) {}
@@ -312,6 +315,7 @@ struct Builder::Impl {
         // in every (bin,value) entry. Only final 16-bit values are retained.
         std::vector<std::vector<uint16_t>> bins;
         std::vector<uint32_t> original_ids;
+        std::vector<uint32_t> raw_nonempty;
         std::vector<uint32_t> final_ids;
         std::vector<const Sketch::BinDash*> original_sketches;
         std::vector<uint64_t> packed;
@@ -357,6 +361,29 @@ void Builder::finishSketch(Sketch::BinDash& sketch, uint32_t original_id) {
     appendImpl(sketch, original_id, &sketch);
 }
 
+void Builder::appendPacked(const uint64_t* packed, size_t words, uint32_t raw_nonempty,
+                          uint32_t original_id, int k, uint64_t seed) {
+    require(!impl_->finished.load(std::memory_order_acquire), "BinDash builder is already finished");
+    require(packed && words == size_t(impl_->bins / 64) * 16 && raw_nonempty <= impl_->bins &&
+            k > 0 && k <= 32 && original_id <= uint32_t(INT32_MAX), "Invalid packed BinDash record");
+    const size_t worker = omp_in_parallel() ? size_t(omp_get_thread_num()) :
+        std::hash<std::thread::id>{}(std::this_thread::get_id());
+    auto& shard = *impl_->shards[worker % impl_->shards.size()];
+    std::lock_guard<std::mutex> guard(shard.mutex);
+    if (!shard.k) { shard.k = k; shard.seed = seed; }
+    require(shard.k == k && shard.seed == seed, "Incompatible imported BinDash parameters");
+    shard.packed.insert(shard.packed.end(), packed, packed + words);
+    for (uint32_t bin = 0; bin < impl_->bins; ++bin) {
+        uint16_t value = 0;
+        for (uint32_t bit = 0; bit < 16; ++bit)
+            value |= uint16_t(((packed[size_t(bin / 64) * 16 + bit] >> (bin % 64)) & 1ULL) << bit);
+        shard.bins[bin].push_back(value);
+    }
+    shard.original_ids.push_back(original_id);
+    shard.raw_nonempty.push_back(raw_nonempty);
+    shard.original_sketches.push_back(nullptr);
+}
+
 void Builder::appendImpl(const Sketch::BinDash& sketch, uint32_t original_id,
                          Sketch::BinDash* consume) {
     require(!impl_->finished.load(std::memory_order_acquire),
@@ -377,6 +404,7 @@ void Builder::appendImpl(const Sketch::BinDash& sketch, uint32_t original_id,
     const size_t offset = shard.packed.size();
     require(offset <= shard.packed.max_size() - stride, "BinDash packed shard is too large");
     shard.packed.resize(offset + stride);
+    const uint32_t raw_nonempty = sketch.getRawNonempty();
     if (consume) {
         // Densify once, write native packed words and final 16-bit values in
         // the same pass. There is no pack -> getBinValue round trip.
@@ -390,6 +418,7 @@ void Builder::appendImpl(const Sketch::BinDash& sketch, uint32_t original_id,
     for (uint32_t bin = 0; bin < impl_->bins; ++bin)
         shard.bins[bin].push_back(shard.values[bin]);
     shard.original_ids.push_back(original_id);
+    shard.raw_nonempty.push_back(raw_nonempty);
     shard.original_sketches.push_back(consume ? nullptr : &sketch);
 }
 
@@ -469,6 +498,7 @@ std::unique_ptr<Prepared> Builder::finish(
             const uint32_t original = shard.original_ids[i];
             const uint32_t id = dense_remap.empty() ? read_remap.at(original) : dense_remap.at(original);
             shard.final_ids[i] = id;
+            result->data.raw_nonempty_[id] = shard.raw_nonempty.at(i);
             std::copy_n(shard.packed.data() + i * stride, stride,
                         result->data.packed_.data() + size_t(id) * stride);
         }

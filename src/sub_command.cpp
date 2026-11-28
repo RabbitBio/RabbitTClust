@@ -15,6 +15,7 @@
 #include "mst_search.h"
 #include "bindash_mst.h"
 #include "bindash_index.h"
+#include "bindash_io.h"
 #include "setsketch_clustering.h"
 #include <unordered_set>
 #include <sys/stat.h>  // For stat()
@@ -2406,9 +2407,14 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 			cerr << "ERROR: unsupported sketch algorithm: " << sketchFunc << endl;
 			exit(1);
 		}
+		const bool save_bindash = sketch_func_id == SKETCH_BINDASH && isSave;
 		if(isGenericRabbitSketch(sketch_func_id) && isSave){
-			cerr << "-----NOTE: persistent --presketched files are not yet available for "
-			     << sketchFunc << "; running this clustering in memory" << endl;
+			if (!save_bindash)
+				cerr << "-----NOTE: persistent --presketched files are not yet available for "
+				     << sketchFunc << "; running this clustering in memory" << endl;
+			// BinDash persists finalized sketches after Builder::finish below.
+			// Saving sketches does not force an unrestricted MST or save a
+			// threshold forest as though it were an unrestricted MST.
 			isSave = false;
 		}
 
@@ -2440,6 +2446,12 @@ void compute_kssd_sketches_with_index(vector<KssdSketchInfo>& sketches, KssdPara
 		if (setsketch_builder) {
 			setsketch_prepared = setsketch_builder->finish(sketches, threads);
 			setsketch_builder.reset();
+		}
+		if (save_bindash) {
+			const double save_start = get_sec();
+			rabbit_bindash::saveSketchFolder(folder_path, sketches, sketchByFile, bindash_prepared.get(),
+			    ((uint64_t(std::max(sketchSize, 64)) + 63) / 64) * 64, kmerSize);
+			cerr << "========time of save BinDash sketches is: " << get_sec() - save_start << "========" << endl;
 		}
 		if (bindash_prepared && !sketches.empty()) {
 			const auto& actual = bindash_prepared->data;
