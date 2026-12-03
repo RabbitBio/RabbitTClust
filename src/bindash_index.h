@@ -65,6 +65,14 @@ struct Posting {
 // No N*N distance matrix or dense bins*65536 persistent lookup table.
 class Index {
 public:
+    // Immutable CSR view for optional query accelerators. Pointers remain valid
+    // for the Index's lifetime; callers cannot mutate or reorder its postings.
+    struct BinView {
+        const uint16_t* values;
+        const size_t* offsets;
+        const uint32_t* ids;
+        size_t keys, key_offset;
+    };
     static constexpr size_t missingKey = std::numeric_limits<size_t>::max();
     // Small, fixed working tiles, independent of host and dataset. Lookup
     // transposes at most 1 KiB of values and interleaves independent searches
@@ -75,6 +83,7 @@ public:
     Index(const Data& data, const std::vector<uint32_t>& ids, int threads);
     Posting lookup(uint32_t bin, uint16_t value) const;
     size_t keyId(uint32_t bin, uint16_t value) const;
+    BinView binView(uint32_t bin) const;
     // Output is query-major, with data.bins cells per query; only this tile's
     // cells are written. Concurrent, disjoint tiles require no synchronization.
     void keyIdsTile(const Data& data, const uint32_t* queries, size_t count,

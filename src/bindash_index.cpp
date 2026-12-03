@@ -358,6 +358,12 @@ void Index::keyIdsTile(const Data& data, const uint32_t* queries, size_t count,
         });
 }
 
+Index::BinView Index::binView(uint32_t bin) const {
+    const auto& source = bins_.at(bin);
+    return {source.values.data(), source.offsets.data(), source.ids.data(),
+            source.values.size(), source.key_offset};
+}
+
 size_t Index::bytes() const {
     size_t bytes = bins_.capacity() * sizeof(Bin);
     for (const auto& bin : bins_) bytes += bin.values.capacity() * sizeof(uint16_t) +

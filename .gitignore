@@ -76,3 +76,10 @@ benchmark/results/containment_scc_233_20260815/*
 # Test/evaluation imports may create bytecode; publish source only.
 __pycache__/
 *.py[cod]
+
+# Optional phylogeny prototype: source only, no compiled/data artifacts.
+!experimental/
+!experimental/phylo/
+!experimental/phylo/.gitignore
+!experimental/phylo/*.py
+!experimental/phylo/*.cpp

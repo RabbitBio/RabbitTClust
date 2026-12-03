@@ -316,6 +316,14 @@ if(BUILD_TESTING)
 		src/bindash_index.cpp src/bindash_greedy.cpp src/bindash_mst.cpp src/numa_locality.cpp)
 	target_link_libraries(bindash-clustering-test rabbitsketch_embedded z)
 	add_test(NAME bindash-clustering-test COMMAND bindash-clustering-test)
+	# Fixed-threshold connectivity for the opt-in phylogeny pipeline; this does
+	# not change the production MST/Greedy entry points or their defaults.
+	add_executable(bindash-components-test tests/bindash_components_test.cpp
+		src/bindash_components.cpp src/bindash_index.cpp src/numa_locality.cpp)
+	target_link_libraries(bindash-components-test rabbitsketch_embedded z)
+	add_test(NAME bindash-components-exact COMMAND bindash-components-test)
+	add_test(NAME bindash-components-thread-limit COMMAND bindash-components-test)
+	set_tests_properties(bindash-components-thread-limit PROPERTIES ENVIRONMENT "OMP_THREAD_LIMIT=2")
 	find_package(PythonInterp 3 QUIET)
 	if(PYTHONINTERP_FOUND AND NOT USE_DBSCAN)
 		if(USE_GREEDY)

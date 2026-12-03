@@ -174,6 +174,49 @@ not depend on machine identity or dataset labels.
 ./clust-dbscan --sketch setsketch -s 1024 --eps 0.05 --minpts 5 -l -i bacteria.list -o setsketch.cluster
 ```
 
+### RabbitTree (experimental)
+
+`experimental/phylo/run.py` builds a phylogenetic tree with one FASTA assembly
+(all contigs) per leaf. It is separate from RabbitTClust's clustering defaults.
+Build the optional adapter with `python experimental/phylo/build_native.py`;
+Python dependencies are NumPy, DendroPy, and pybind11 (build only). CCPhylo and
+APPLES-2 are external dependencies, with APPLES dependencies available in the
+chosen Python environment or via `--apples-pythonpath`.
+
+The default is **component-balanced backbone selection (C)**: construct BinDash
+Sketches and their inverted index, find exact connected components at a fixed
+distance threshold, and distribute the backbone budget evenly across available
+components by water filling. DNJ builds the backbone tree; APPLES-2 places every
+remaining sample. Components use direct concurrent unions, not MST edge sorting,
+and are canonically numbered so thread scheduling does not change selection.
+
+```bash
+# taxa.tsv has unique Newick-safe taxon labels and FASTA paths in taxon/path columns.
+python experimental/phylo/run.py --samples taxa.tsv --output tree-output \
+  --dnj /path/to/ccphylo --apples-source /path/to/apples --threads 128
+```
+
+The tree defaults are `k=19`, 16,384 BinDash bins, hash seed 42, 2,000 backbone
+samples, and selection seed 20261202. Use `--backbone-size` for inputs smaller
+than 2,000 samples (minimum four).
+
+- `--selection balanced` explicitly selects the default C workflow. Its grouping
+  threshold is `--cluster-threshold 0.05`; `--grouping mst` retains the older
+  grouping implementation for equivalence checks.
+- `--selection farthest` selects D: each new backbone sample maximizes its
+  distance to the nearest selected sample. Selection distances are cached and
+  reused for DNJ and placement; this option does not build the inverted index.
+- `--mode full-dnj` builds directly from all samples, without APPLES placement.
+- The legacy `--mode balanced` remains supported; an explicit `--selection`
+  overrides the default in either backbone mode.
+
+C is an operational default, not a claim of universally better topology.
+Both selectors use only input distances and a fixed selection seed, never
+reference taxonomy or reference-tree scores. Exact threshold components refer
+to the BinDash estimator; the complete phylogenetic pipeline remains approximate.
+Correctness checks can be run with `python experimental/phylo/test_pipeline.py`
+after building the adapter (SciPy is an additional test-only dependency).
+
 ### Directed FracMinHash containment-SCC
 
 `clust-containment` is intended for relationships that a symmetric distance
