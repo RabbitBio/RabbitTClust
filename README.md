@@ -217,6 +217,74 @@ to the BinDash estimator; the complete phylogenetic pipeline remains approximate
 Correctness checks can be run with `python experimental/phylo/test_pipeline.py`
 after building the adapter (SciPy is an additional test-only dependency).
 
+#### Experimental nucleotide-marker pipeline
+
+`experimental/phylo/marker_pipeline.py` is a separate FASTA-to-tree entry point:
+positional DNA seeds propose marker windows, DNA profile searches validate them,
+profile alignments map accepted bases to fixed columns, and packed exact
+mismatch/comparable-site counts feed p-distance and full DNJ. Every input
+assembly remains a leaf. Ambiguous copies/columns remain missing; a sample with
+no DNA evidence or disconnected pairwise evidence causes an explicit failure.
+Missing pair distances in a connected evidence graph use shortest paths and
+are reported separately. Neither reference taxonomy nor a reference tree is
+used for inference. Seed prefiltering is heuristic, not exhaustive homology
+search.
+
+Build with `python experimental/phylo/build_marker_seed.py`. This entry point
+requires Python 3.11+, NumPy, SciPy, DendroPy, pybind11 (build only), a C++17
+compiler with OpenMP, zlib, HMMER's DNA tools (`nhmmer`, `hmmalign`), and CCPhylo.
+The supplied library is reusable; input FASTAs are searched afresh on each run.
+No profile library, genome data, cached hits, or experimental outputs are
+bundled with the source.
+
+```bash
+# taxa.tsv: tab-separated taxon/path columns, with unique Newick-safe labels.
+# --hmmer is the directory containing nhmmer and hmmalign.
+python experimental/phylo/marker_pipeline.py --manifest taxa.tsv \
+  --library /path/to/fixed-dna-library --hmmer /path/to/hmmer/bin \
+  --dnj /path/to/ccphylo --output dna-tree-output --threads 128 \
+  --profile-context --uniform-posterior --codon-positions 12
+```
+
+The library supplies `profiles.json` with an ordered `profiles` list containing
+each `gene` and HMM match-state `columns`, `reference_dna/GENE.fna`, and
+`profiles/GENE.hmm`. Phase filtering additionally requires the original
+`alignments/GENE.afa`, DNA HMMs built with `MAP yes`, and each profile's
+`reference_fasta_sha256`, `alignment_sha256`, and `hmm_sha256`. A
+`references.json` file supplies a `references` list; each entry has an
+`accession` matching its reference FASTA ID and `selected[GENE]` containing the
+original CDS `header` and `length`. CDSs must be complete and already in coding
+orientation. Hashes, membership, sequence reconstruction, and coordinates are
+validated before deriving phases; partial or ambiguous CDS metadata is rejected.
+
+- `--codon-positions all` is the unchanged default: retain all accepted columns.
+- `--codon-positions 12` retains only reliable first/second CDS positions.
+- `--codon-positions not3` additionally retains originally accepted columns
+  whose phase cannot be assigned. This is an ablation option, not the default.
+
+Phases follow each reference CDS through alignment gaps and the HMM's original
+alignment map, never a modulo operation on concatenated columns. At least two
+complete references must unanimously support a phase. Constant sites remain;
+phase filtering neither fills missing bases nor drops samples. The complete
+`markers.fna` is preserved, with the selected alignment, mask and provenance
+written separately. `tree.nwk` contains the complete output tree; timing in
+`metrics.json` includes fresh library indexing, FASTA search, extraction,
+alignment, distance computation, DNJ and leaf validation. Compilation, cache
+eviction and final diagnostic exports are outside that timer.
+
+The additional-locus and F81-refinement prototypes are opt-in and disabled by
+default. They require `build_locus_extension.py` and `build_marker_refine.py`,
+respectively, and cannot currently be combined with phase filtering. They are
+not claims of improved tree quality. Build all three optional modules to run
+their source-only regression tests:
+
+```bash
+cd experimental/phylo
+python -m unittest test_marker_phase test_pendant_coverage test_marker_pipeline \
+  test_marker_seed test_marker_columns test_dna_distance test_marker_native \
+  test_locus_extension test_marker_refine
+```
+
 ### Directed FracMinHash containment-SCC
 
 `clust-containment` is intended for relationships that a symmetric distance
